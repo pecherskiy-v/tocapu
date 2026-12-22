@@ -81,10 +81,15 @@ tocapu does not ship them; it finds the ones on your machine.
 | Vue | vue-language-server, with typescript-language-server | `npm install -g @vue/language-server` |
 | C, C++ | clangd | `winget install LLVM.LLVM`, `brew install llvm` |
 | Kotlin | kotlin-lsp (JetBrains) | `brew install JetBrains/utils/kotlin-lsp`, or [its releases](https://github.com/Kotlin/kotlin-lsp) |
-| Swift | sourcekit-lsp | comes with the [Swift toolchain](https://www.swift.org/install/) |
+| Swift | sourcekit-lsp | comes with the [Swift toolchain](https://www.swift.org/install/); on macOS an Xcode or XcodeGen project, or loose files, gets an index tocapu builds with `swiftc` |
+| PHP | Intelephense | `npm install -g intelephense` (the free version offers no rename; `rename` is built from its references, and a renamed class, interface, trait or enum takes its file with it) |
+| Dart | the Dart analysis server (`dart language-server`) | comes with the [Flutter or Dart SDK](https://dart.dev/get-dart) |
+| Bash | bash-language-server | `npm install -g bash-language-server` (diagnostics need [shellcheck](https://github.com/koalaman/shellcheck); a `source "$(dirname "$0")/…"` is not followed) |
 
 `tocapu doctor` shows which ones it found. A server somewhere else is named in `~/.tocapu/config`
-(`clangd = …`, `kotlin_server = …`, `sourcekit_lsp = …`, `vue_server = …`, `typescript_server = …`).
+(`clangd = …`, `kotlin_server = …`, `sourcekit_lsp = …`, `vue_server = …`, `typescript_server = …`,
+`php_server = …`, the npm package folder, `dart_server = …`, the `dart` executable,
+`bash_server = …`, the npm package folder).
 
 Opening a project with a language server runs some of its code, as opening it in an editor does: build
 scripts and procedural macros (Rust), the build import (Kotlin, Swift). `rust.run_build_code = false` in the
@@ -114,7 +119,7 @@ the edit suite on one project each: [step9.md](bench/results/2026-12-15-windows/
 | `references` | every use of a symbol across the project, grouped by file |
 | `replace_symbol` | replaces a symbol's whole text, then reports the errors the edit caused |
 | `insert` | inserts code before or after a symbol, above its comments and attributes |
-| `rename` | renames a symbol in every file that uses it |
+| `rename` | renames a symbol in every file that uses it; where the server offers no rename (PHP), from its references, and a class-like whose file carries its name takes the file with it (`Old.php` → `New.php`, all or nothing); after a PHP rename of a method, property or constant, the uses that may be left come first |
 | `diagnostics` | the errors and warnings of a file |
 
 The whole tool list is 4,103 characters, so it costs little in every session.

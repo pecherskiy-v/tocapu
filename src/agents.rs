@@ -490,7 +490,11 @@ fn agent_entry(user: &Path, agent: &str) -> Result<Option<String>, String> {
 }
 fn version(cmd: &lang::ServerCommand, language: lang::Lang) -> String {
     use std::process::{Command, Stdio};
-    if language == lang::Lang::Vue {
+    // npm packages: the version is in the package.json two levels above the server script.
+    if matches!(
+        language,
+        lang::Lang::Vue | lang::Lang::Php | lang::Lang::Bash
+    ) {
         return cmd
             .args
             .first()
@@ -555,12 +559,17 @@ fn version(cmd: &lang::ServerCommand, language: lang::Lang) -> String {
                 if let Some(mut stdout) = child.stdout.take() {
                     let _ = stdout.read_to_string(&mut s);
                 }
-                return s
+                let line = s
                     .lines()
                     .next()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("version unavailable")
                     .to_string();
+                // `dart --version` adds a build stamp and the platform after the channel.
+                return match language {
+                    lang::Lang::Dart => line.split(" (").next().unwrap_or(&line).to_string(),
+                    _ => line,
+                };
             }
             Ok(None) if start.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(Duration::from_millis(25))
@@ -598,8 +607,14 @@ pub fn doctor(user: &Path, home: &Path, write: bool) -> Result<(), String> {
                     lang::Lang::Cpp => "clangd",
                     lang::Lang::Kotlin => "kotlin_server",
                     lang::Lang::Swift => "sourcekit_lsp",
+                    lang::Lang::Php => "php_server",
+                    lang::Lang::Dart => "dart_server",
+                    lang::Lang::Bash => "bash_server",
                 };
-                let p = if matches!(l, lang::Lang::TypeScript | lang::Lang::Vue) {
+                let p = if matches!(
+                    l,
+                    lang::Lang::TypeScript | lang::Lang::Vue | lang::Lang::Php
+                ) {
                     PathBuf::from(cmd.args.first().unwrap())
                         .ancestors()
                         .find(|p| p.join("package.json").is_file())

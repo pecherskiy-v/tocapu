@@ -6,9 +6,12 @@ mod json;
 mod lang;
 mod lsp;
 mod mcp;
+mod php;
 #[allow(dead_code, clippy::items_after_test_module)]
 mod pipe;
 mod python;
+#[allow(dead_code)]
+mod swift;
 mod tools;
 
 use std::path::PathBuf;

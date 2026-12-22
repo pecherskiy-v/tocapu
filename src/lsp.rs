@@ -22,6 +22,124 @@ fn array(v: Vec<Value>) -> Value {
 fn number(v: u64) -> Value {
     Value::Num(v as f64)
 }
+fn encloses(outer: crate::edit::Range, inner: crate::edit::Range) -> bool {
+    let key = |p: crate::edit::Position| (p.line, p.character);
+    key(outer.start) <= key(inner.start) && key(outer.end) >= key(inner.end)
+}
+/// Flat `SymbolInformation`s (a `location` each) as the `DocumentSymbol` tree the others give:
+/// nested by containment, the name marked as the selection range.
+fn nest_flat(items: &[Value], text: &str, encoding: &str) -> Option<Vec<Value>> {
+    struct Node {
+        range: crate::edit::Range,
+        name: String,
+        kind: Value,
+        location: Value,
+        selection: Value,
+        children: Vec<usize>,
+    }
+    fn build(nodes: &[Node], index: usize) -> Value {
+        let node = &nodes[index];
+        obj(vec![
+            ("name", s(&node.name)),
+            ("kind", node.kind.clone()),
+            ("range", node.location.clone()),
+            ("selectionRange", node.selection.clone()),
+            (
+                "children",
+                array(
+                    node.children
+                        .iter()
+                        .map(|child| build(nodes, *child))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    for item in items {
+        let location = item.get("location").and_then(|l| l.get("range"))?;
+        let range = crate::tools::lsp_range(location)?;
+        let name = item.str_at("name").unwrap_or("").to_owned();
+        // The name sits at the start of the range (`function name() {`, `export NAME=`).
+        let selection = crate::edit::range_bytes(text, range, encoding)
+            .ok()
+            .and_then(|(start, end)| {
+                let found = find_word(text.get(start..end)?, &name)?;
+                Some(obj(vec![
+                    ("start", position_at(text, start + found, encoding)),
+                    (
+                        "end",
+                        position_at(text, start + found + name.len(), encoding),
+                    ),
+                ]))
+            })
+            .unwrap_or_else(|| location.clone());
+        nodes.push(Node {
+            range,
+            name,
+            kind: item.get("kind").cloned().unwrap_or(Value::Null),
+            location: location.clone(),
+            selection,
+            children: Vec::new(),
+        });
+    }
+    // Document order; the innermost range still open above is the parent.
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|i| {
+        let r = nodes[*i].range;
+        (
+            r.start.line,
+            r.start.character,
+            std::cmp::Reverse((r.end.line, r.end.character)),
+        )
+    });
+    let mut roots = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for index in order {
+        let range = nodes[index].range;
+        while let Some(top) = open.last().copied() {
+            if encloses(nodes[top].range, range) {
+                break;
+            }
+            open.pop();
+        }
+        match open.last().copied() {
+            Some(parent) => nodes[parent].children.push(index),
+            None => roots.push(index),
+        }
+        open.push(index);
+    }
+    Some(roots.iter().map(|root| build(&nodes, *root)).collect())
+}
+/// Where `name` stands as a whole word in `text` (`function f() {` holds `f`, not the
+/// `f` of `function`).
+fn find_word(text: &str, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).find_map(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + name.len()..].chars().next();
+        (before.is_none_or(|c| !word(c)) && after.is_none_or(|c| !word(c))).then_some(index)
+    })
+}
+/// The position of the byte at `byte`, counted the way `encoding` counts.
+fn position_at(text: &str, byte: usize, encoding: &str) -> Value {
+    let before = text.get(..byte).unwrap_or(text);
+    let line = before.matches('\n').count() as u64;
+    let start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let content = &before[start..];
+    let character = if encoding == "utf-8" {
+        content.len() as u64
+    } else {
+        content.encode_utf16().count() as u64
+    };
+    obj(vec![
+        ("line", number(line)),
+        ("character", number(character)),
+    ])
+}
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -73,13 +191,35 @@ pub struct State {
     pub progress: String,
     pub progress_tokens: BTreeSet<String>,
     pub index_ended: Option<Instant>,
+    /// When the current index or analysis run began; a run that began before a text was
+    /// sent did not see it.
+    pub index_began: Option<Instant>,
     /// Set when the server was told files changed; cleared when an index run ends.
     pub index_expected: Option<Instant>,
+    /// When Intelephense last logged that it searches a folder for files to index: a run
+    /// follows at once if that finds one, and nothing at all if it finds none.
+    pub index_searched_at: Option<Instant>,
+    /// The server said it is indexing or analysing (Intelephense's `indexingStarted` until
+    /// its `indexingEnded`, Dart's `$/analyzerStatus` with `isAnalyzing`); nothing that
+    /// waits for an index may run meanwhile.
+    pub indexing: bool,
     pub requests: BTreeSet<String>,
     pub diagnostics: HashMap<PathBuf, Vec<Value>>,
     pub diagnostic_pushes: HashMap<PathBuf, u64>,
+    /// When the last push for a file arrived (Intelephense's first one after an open is a reset).
+    pub diagnostic_push_at: HashMap<PathBuf, Instant>,
     /// Document version the last push named (gopls names it).
     pub diagnostic_versions: HashMap<PathBuf, u64>,
+    /// Intelephense: how many texts tocapu sent, file changes it announced and symbol
+    /// re-reads it got so far. The server diagnoses a document with the symbols it holds of
+    /// every other (it re-reads those only at an open, an outline request or a diagnosis of
+    /// their own), so a push made before a later change may have resolved a name that no
+    /// longer exists.
+    pub definitions: u64,
+    /// Intelephense: `definitions` as it stood when the last push for a file arrived.
+    pub diagnosed_with: HashMap<PathBuf, u64>,
+    /// Intelephense: when the server last read a file's symbols (`Client::take_symbols`).
+    pub symbols_at: HashMap<PathBuf, Instant>,
     /// Files clangd is still building; its first push after a header change is stale.
     pub busy_files: std::collections::HashSet<PathBuf>,
     pub flycheck: Flycheck,
@@ -88,6 +228,26 @@ pub struct State {
     /// `Some(None)` once every folder imported, `Some(Some(why))` when one did not.
     pub kotlin_import: Option<Option<String>>,
     pub kotlin_importing: bool,
+    /// bash-language-server follows `source` only with a constant path; the files it said
+    /// it could not follow are listed here, since their sourced files are not searched.
+    pub source_gaps: BTreeSet<PathBuf>,
+    /// bash-language-server linted nothing: it found no shellcheck executable (5.6).
+    pub shellcheck_missing: bool,
+}
+impl State {
+    /// An index or analysis run began: nothing that waits for one may run until it ends.
+    fn index_run_started(&mut self) {
+        self.indexing = true;
+        self.index_ended = None;
+        self.index_began = Some(Instant::now());
+        self.progress = "indexing".into();
+    }
+    fn index_run_ended(&mut self) {
+        self.indexing = false;
+        self.index_ended = Some(Instant::now());
+        self.index_expected = None;
+        self.progress = "index ended".into();
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Flycheck {
@@ -230,26 +390,70 @@ pub struct Client {
     pub state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
     next: AtomicU64,
-    docs: Mutex<HashMap<PathBuf, (u64, String, u64)>>,
+    /// Open documents: version, text last sent, use order, when that text was sent.
+    docs: Mutex<HashMap<PathBuf, (u64, String, u64, Instant)>>,
     doc_clock: AtomicU64,
     pub encoding: Mutex<String>,
     pub spawned: Instant,
     pub initialized: Mutex<Duration>,
     index_required: bool,
+    /// The server advertised `renameProvider`; the free Intelephense does not, and its
+    /// rename answers nothing instead of refusing.
+    pub rename_provider: AtomicBool,
+    /// The server advertised `implementationProvider`; Intelephense 1.14 does not.
+    pub implementation_provider: AtomicBool,
+    /// The server takes `textDocument/didSave`; the Dart server does not (3.14).
+    save_support: AtomicBool,
     /// The project root and what its files looked like at the last call (see `watches`).
     watched: Mutex<(PathBuf, Stamps)>,
+    /// Swift without a project file sourcekit-lsp reads: the index tocapu built for it
+    /// (src/swift.rs), which the server was started on instead of the project.
+    index: Option<Arc<crate::swift::Index>>,
+    /// Bash: a file another program deleted; bash-language-server forgets no file it
+    /// parsed, so the server has to start again before the next cross-file request.
+    pub restart_pending: AtomicBool,
     relay: Arc<Mutex<Option<Relay>>>,
 }
 
 /// Modification time and length of each watched file.
 type Stamps = HashMap<PathBuf, (std::time::SystemTime, u64)>;
+/// How long an index run must have been over before a cross-file request is sent: the
+/// servers other than Intelephense may start their next run within a second. Intelephense
+/// emits `indexingEnded` once its queue is empty and re-indexes only when told of a change
+/// (measured on 1.14.4: references asked at once were complete).
+fn index_quiet(language: lang::Lang) -> Duration {
+    if language == lang::Lang::Php {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
+    }
+}
+/// Intelephense at start without an index run so far: its log line says it searched a
+/// folder for files to index, and a run begins the moment that finds one. When the stored
+/// state covers every file nothing follows; half a second after the last line the search
+/// is over (measured: 29 ms for 1,100 files, so some 20,000 fit). Until then, and without
+/// the line at all, the fixed wait after start applies.
+fn index_searched(language: lang::Lang, state: &State) -> bool {
+    language == lang::Lang::Php
+        && state.index_began.is_none()
+        && state
+            .index_searched_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
+}
 
-/// Servers that keep the old text of a closed file until the client says it changed: gopls and
-/// sourcekit-lsp; basedpyright sees a change but not a new file.
+/// The servers told of files another program created, changed or deleted since the last call
+/// (`Client::outside_changes`): gopls and basedpyright keep the old text of a closed file until
+/// the client says it changed (basedpyright sees a change but not a new file); sourcekit-lsp,
+/// Intelephense and bash-language-server see no such file at all; the others watch the files
+/// themselves.
 fn watches(language: lang::Lang) -> bool {
     matches!(
         language,
-        lang::Lang::Swift | lang::Lang::Go | lang::Lang::Python
+        lang::Lang::Swift
+            | lang::Lang::Go
+            | lang::Lang::Python
+            | lang::Lang::Php
+            | lang::Lang::Bash
     )
 }
 fn watched_file(language: lang::Lang, name: &str) -> bool {
@@ -260,6 +464,8 @@ fn watched_file(language: lang::Lang, name: &str) -> bool {
         lang::Lang::Python => {
             matches!(ext, "py" | "pyi") || matches!(name, "pyproject.toml" | "pyrightconfig.json")
         }
+        lang::Lang::Php => ext == "php",
+        lang::Lang::Bash => lang::Lang::from_path(Path::new(name)) == Some(lang::Lang::Bash),
         _ => false,
     }
 }
@@ -291,8 +497,9 @@ fn stamps(root: &Path, language: lang::Lang) -> Stamps {
     walk(root, language, &mut out);
     out
 }
-/// The `changes` of `workspace/didChangeWatchedFiles`: 1 is created, 2 changed, 3 deleted.
-fn changed_files(before: &Stamps, now: &Stamps) -> Vec<Value> {
+/// The files that differ: 1 is created, 2 changed, 3 deleted (the types of
+/// `workspace/didChangeWatchedFiles`).
+fn changed_paths(before: &Stamps, now: &Stamps) -> Vec<(PathBuf, u64)> {
     now.iter()
         .filter_map(|(path, stamp)| match before.get(path) {
             Some(old) if old == stamp => None,
@@ -305,7 +512,14 @@ fn changed_files(before: &Stamps, now: &Stamps) -> Vec<Value> {
                 .filter(|path| !now.contains_key(*path))
                 .map(|path| (path, 3)),
         )
-        .map(|(path, kind)| obj(vec![("uri", s(&uri(path))), ("type", number(kind))]))
+        .map(|(path, kind)| (path.clone(), kind))
+        .collect()
+}
+/// The `changes` of `workspace/didChangeWatchedFiles`.
+fn changed_files(changes: &[(PathBuf, u64)]) -> Vec<Value> {
+    changes
+        .iter()
+        .map(|(path, kind)| obj(vec![("uri", s(&uri(path))), ("type", number(*kind))]))
         .collect()
 }
 /// Whether there can be a package that was not there before: a new file (its folder may have held only
@@ -467,6 +681,93 @@ fn folder(root: &Path) -> Value {
         ),
     ])
 }
+/// Where Intelephense keeps its index (`storagePath`, `os.tmpdir()/intelephense` by default)
+/// and its other state (`globalStoragePath`, `~/intelephense` by default): under the tocapu
+/// home, so that nothing lands in the project or in the user's home directory.
+fn intelephense_cache(home: &Path) -> (PathBuf, PathBuf) {
+    let base = home.join("cache").join("intelephense");
+    let global = base.join("global");
+    let _ = std::fs::create_dir_all(&global);
+    (base, global)
+}
+fn initialization_options(
+    language: lang::Lang,
+    root: &Path,
+    home: &Path,
+    command: &lang::ServerCommand,
+) -> Value {
+    let bool_true = || Value::Bool(true);
+    match language {
+        lang::Lang::Rust => {
+            // The user can turn off what runs code of the project (DESIGN §6.4).
+            let run_code = lang::config_flag(home, "rust.run_build_code") != Some(false);
+            let enable = |on: bool| obj(vec![("enable", Value::Bool(on))]);
+            obj(vec![
+                ("files", obj(vec![("watcher", s("server"))])),
+                (
+                    "workspace",
+                    obj(vec![(
+                        "symbol",
+                        obj(vec![("search", obj(vec![("kind", s("all_symbols"))]))]),
+                    )]),
+                ),
+                ("checkOnSave", Value::Bool(run_code)),
+                ("cargo", obj(vec![("buildScripts", enable(run_code))])),
+                ("procMacro", enable(run_code)),
+                ("cachePriming", enable(false)),
+            ])
+        }
+        lang::Lang::Go => obj(vec![("symbolScope", s("workspace"))]),
+        lang::Lang::TypeScript => {
+            let mut ts = vec![("useSyntaxServer", s("never"))];
+            if let Some(path) = &command.tsserver {
+                ts.push(("path", s(&path.to_string_lossy())));
+            }
+            let mut options = vec![
+                ("tsserver", obj(ts)),
+                ("disableAutomaticTypingAcquisition", Value::Bool(true)),
+            ];
+            if std::fs::read_to_string(root.join("package.json")).is_ok_and(|s| vue_project(&s))
+                && let Some(package) = lang::vue_package(home)
+            {
+                options.push((
+                    "plugins",
+                    array(vec![obj(vec![
+                        ("name", s("@vue/typescript-plugin")),
+                        ("location", s(&package.to_string_lossy())),
+                        ("languages", array(vec![s("vue")])),
+                    ])]),
+                ));
+            }
+            obj(options)
+        }
+        lang::Lang::Vue => obj(vec![(
+            "typescript",
+            obj(vec![(
+                "tsdk",
+                s(&command
+                    .tsserver
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .unwrap_or(Path::new(""))
+                    .to_string_lossy()),
+            )]),
+        )]),
+        lang::Lang::Cpp => obj(vec![("clangdFileStatus", bool_true())]),
+        lang::Lang::Php => {
+            let (storage, global) = intelephense_cache(home);
+            obj(vec![
+                ("storagePath", s(&storage.to_string_lossy())),
+                ("globalStoragePath", s(&global.to_string_lossy())),
+            ])
+        }
+        lang::Lang::Python
+        | lang::Lang::Kotlin
+        | lang::Lang::Swift
+        | lang::Lang::Dart
+        | lang::Lang::Bash => Value::Null,
+    }
+}
 /// `python` is the interpreter to give to basedpyright (see `python.rs`).
 fn server_reply(
     method: &str,
@@ -486,6 +787,14 @@ fn server_reply(
                     (Some("python"), Some(program)) => {
                         obj(vec![("pythonPath", s(&program.to_string_lossy()))])
                     }
+                    (Some("intelephense"), _) => {
+                        // Intelephense (1.14.4) diagnoses an open or changed document 1 s after
+                        // the last change by default; set to run on save it diagnoses at once
+                        // when told of a save, and every other open document with it (measured:
+                        // 7 to 90 ms). The tools tell it of a save after the texts they send
+                        // for PHP files whose diagnostics they wait for.
+                        obj(vec![("diagnostics", obj(vec![("run", s("onSave"))]))])
+                    }
                     _ => Value::Null,
                 })
                 .collect(),
@@ -498,6 +807,32 @@ fn server_reply(
         | "window/showMessageRequest" => Ok(Value::Null),
         _ if method.ends_with("/refresh") => Ok(Value::Null),
         _ => Err(()),
+    }
+}
+/// A server published the diagnostics of `path`. Intelephense (1.14.4) keeps the diagnostics
+/// of 50 documents (its DiagnosticStore, MAX_DOCUMENTS) and, when it drops the oldest for a
+/// newly diagnosed one, publishes an empty set with `isClear` for it: not a diagnosis
+/// (measured: with 64 documents open, a file's real errors were replaced by it). The last
+/// real push stands; the server diagnoses the file again when that is not current
+/// (tools::intelephense_edit).
+fn diagnostics_pushed(st: &mut State, path: &Path, params: &Value) {
+    if params.get("isClear") == Some(&Value::Bool(true)) {
+        return;
+    }
+    *st.diagnostic_pushes.entry(path.to_path_buf()).or_default() += 1;
+    let now = Instant::now();
+    st.diagnostic_push_at.insert(path.to_path_buf(), now);
+    // Intelephense diagnoses a document only after reading its own symbols (its `inferTypes`
+    // before `MasterDiagnosticsVisitor`), so a push also says they stand for the text sent
+    // last.
+    st.symbols_at.insert(path.to_path_buf(), now);
+    let definitions = st.definitions;
+    st.diagnosed_with.insert(path.to_path_buf(), definitions);
+    if let Some(Value::Num(v)) = params.get("version") {
+        st.diagnostic_versions.insert(path.to_path_buf(), *v as u64);
+    }
+    if let Some(items) = params.get("diagnostics").and_then(Value::as_array) {
+        st.diagnostics.insert(path.to_path_buf(), items.to_vec());
     }
 }
 fn reader(
@@ -566,6 +901,35 @@ fn reader(
                         // It says so again when it has taken in a new or a deleted file.
                         st.index_expected = None;
                     }
+                    // Intelephense (1.14.4) logs this for every folder right after
+                    // `initialized`; `indexingStarted` follows at once when the search finds
+                    // a file to index, and nothing does when the stored state covers all.
+                    "window/logMessage"
+                        if language == lang::Lang::Php
+                            && params
+                                .str_at("message")
+                                .is_some_and(|m| m.ends_with("for files to index.")) =>
+                    {
+                        st.index_searched_at = Some(Instant::now());
+                    }
+                    // bash-language-server (5.6) reports its one pass over the project, which
+                    // resolves `source`, only in the log; a `source` it cannot follow as well.
+                    "window/logMessage" if language == lang::Lang::Bash => {
+                        let message = params.str_at("message").unwrap_or("");
+                        if message.contains("BackgroundAnalysis: Completed") {
+                            st.quiescent = true;
+                        } else if message.contains("ShellCheck: disabling linting") {
+                            st.shellcheck_missing = true;
+                        } else if message.contains("non-constant source not supported")
+                            && let Some(path) = message
+                                .split("file://")
+                                .nth(1)
+                                .and_then(|rest| rest.split(" line").next())
+                                .and_then(|u| decode_file_uri(&format!("file://{u}")))
+                        {
+                            st.source_gaps.insert(path);
+                        }
+                    }
                     "window/showMessage" if language == lang::Lang::Kotlin => {
                         if let Some(problem) = kotlin_import_error(params) {
                             st.kotlin_import = Some(Some(problem));
@@ -589,18 +953,22 @@ fn reader(
                         st.flycheck = flycheck_transition(old, params, &mut st.flycheck_tokens);
                         if let Some(v) = params.get("value") {
                             if let Some(token) = params.str_at("token") {
+                                // Dart's analysis shows as the `ANALYZING` token (probed 3.14).
+                                let run = token == "backgroundIndexProgress"
+                                    || (language == lang::Lang::Dart && token == "ANALYZING")
+                                    || token.starts_with("indexing.")
+                                    || token.starts_with("package-reloading.");
                                 match v.str_at("kind") {
                                     Some("begin") => {
                                         st.progress_tokens.insert(token.to_owned());
+                                        if run {
+                                            st.index_run_started();
+                                        }
                                     }
                                     Some("end") => {
                                         st.progress_tokens.remove(token);
-                                        if token == "backgroundIndexProgress"
-                                            || token.starts_with("indexing.")
-                                            || token.starts_with("package-reloading.")
-                                        {
-                                            st.index_ended = Some(Instant::now());
-                                            st.index_expected = None;
+                                        if run {
+                                            st.index_run_ended();
                                         }
                                     }
                                     _ => (),
@@ -615,6 +983,19 @@ fn reader(
                                     .collect::<Vec<_>>()
                                     .join(": ");
                             }
+                        }
+                    }
+                    // Intelephense (1.14.4) sends these around every index run, the first
+                    // one right after `initialized`; references before the end miss files.
+                    "indexingStarted" => st.index_run_started(),
+                    "indexingEnded" => st.index_run_ended(),
+                    // Older analysis servers report `$/analyzerStatus` ({isAnalyzing}) instead
+                    // of the `$/progress` token below; either way references wait for the end.
+                    "$/analyzerStatus" if language == lang::Lang::Dart => {
+                        if params.get("isAnalyzing") == Some(&Value::Bool(true)) {
+                            st.index_run_started();
+                        } else {
+                            st.index_run_ended();
                         }
                     }
                     "textDocument/clangd.fileStatus" => {
@@ -636,14 +1017,7 @@ fn reader(
                             .and_then(decode_file_uri)
                             .and_then(|p| crate::tools::canonical(&p).ok())
                         {
-                            *st.diagnostic_pushes.entry(path.clone()).or_default() += 1;
-                            if let Some(Value::Num(v)) = params.get("version") {
-                                st.diagnostic_versions.insert(path.clone(), *v as u64);
-                            }
-                            if let Some(items) = params.get("diagnostics").and_then(Value::as_array)
-                            {
-                                st.diagnostics.insert(path, items.to_vec());
-                            }
+                            diagnostics_pushed(&mut st, &path, params);
                         }
                     }
                     _ => (),
@@ -665,8 +1039,13 @@ impl Client {
         language: lang::Lang,
         deadline: Instant,
         command: lang::ServerCommand,
+        index: Option<Arc<crate::swift::Index>>,
         stopping: &AtomicBool,
     ) -> Result<Arc<Self>, Error> {
+        // With an index of its own, sourcekit-lsp is started on the index folder, which
+        // holds the compilation database; the project root stays the one watched.
+        let owned = index.as_ref().map(|i| i.workspace());
+        let workspace = owned.as_deref().unwrap_or(root);
         let mut hash = 0xcbf29ce484222325u64;
         for b in root.to_string_lossy().bytes() {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
@@ -693,7 +1072,7 @@ impl Client {
             .then(crate::daemon::program)
             .transpose()
             .map_err(|e| Error::Other(e.to_string()))?;
-        cmd.current_dir(root)
+        cmd.current_dir(workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log));
@@ -732,7 +1111,7 @@ impl Client {
                 pending.clone(),
                 state.clone(),
                 dead.clone(),
-                root.to_path_buf(),
+                workspace.to_path_buf(),
             );
             let relay = relay.clone();
             std::thread::spawn(move || reader(stdout, o, p, s, d, (r, language, python), relay));
@@ -752,26 +1131,39 @@ impl Client {
             encoding: Mutex::new("utf-16".into()),
             spawned,
             initialized: Mutex::new(Duration::ZERO),
+            // What the files looked like when the server started (`before`): the first
+            // comparison announces what changed since then, not the whole project.
             watched: Mutex::new((root.to_path_buf(), before)),
-            index_required: language == lang::Lang::Swift
-                || language == lang::Lang::Cpp
-                    && [
-                        "compile_commands.json",
-                        "build/compile_commands.json",
-                        "compile_flags.txt",
-                    ]
-                    .iter()
-                    .any(|p| root.join(p).is_file()),
+            index,
+            restart_pending: AtomicBool::new(false),
+            index_required: matches!(
+                language,
+                lang::Lang::Swift | lang::Lang::Php | lang::Lang::Dart
+            ) || language == lang::Lang::Cpp
+                && [
+                    "compile_commands.json",
+                    "build/compile_commands.json",
+                    "compile_flags.txt",
+                ]
+                .iter()
+                .any(|p| root.join(p).is_file()),
+            rename_provider: AtomicBool::new(false),
+            implementation_provider: AtomicBool::new(false),
+            save_support: AtomicBool::new(true),
             relay,
         });
+        if language == lang::Lang::Dart {
+            // The Dart server analyses right after `initialized`; references before that
+            // miss files, so an index run is expected to be seen. Intelephense's run at
+            // start is seen by its log line and its notifications (`wait_loaded`), since
+            // it runs only when a file changed since its stored state.
+            lock(&c.state).index_expected = Some(spawned);
+        }
         let bool_true = || Value::Bool(true);
-        // The user can turn off what runs code of the project (DESIGN §6.4).
-        let run_code = lang::config_flag(home, "rust.run_build_code") != Some(false);
-        let enable = |on: bool| obj(vec![("enable", Value::Bool(on))]);
         let params = obj(vec![
             ("processId", number(u64::from(std::process::id()))),
-            ("rootUri", s(&uri(root))),
-            ("workspaceFolders", array(vec![folder(root)])),
+            ("rootUri", s(&uri(workspace))),
+            ("workspaceFolders", array(vec![folder(workspace)])),
             (
                 "capabilities",
                 obj(vec![
@@ -826,61 +1218,7 @@ impl Client {
             ),
             (
                 "initializationOptions",
-                match language {
-                    lang::Lang::Rust => obj(vec![
-                        ("files", obj(vec![("watcher", s("server"))])),
-                        (
-                            "workspace",
-                            obj(vec![(
-                                "symbol",
-                                obj(vec![("search", obj(vec![("kind", s("all_symbols"))]))]),
-                            )]),
-                        ),
-                        ("checkOnSave", Value::Bool(run_code)),
-                        ("cargo", obj(vec![("buildScripts", enable(run_code))])),
-                        ("procMacro", enable(run_code)),
-                        ("cachePriming", enable(false)),
-                    ]),
-                    lang::Lang::Go => obj(vec![("symbolScope", s("workspace"))]),
-                    lang::Lang::TypeScript => {
-                        let mut ts = vec![("useSyntaxServer", s("never"))];
-                        if let Some(path) = &command.tsserver {
-                            ts.push(("path", s(&path.to_string_lossy())));
-                        }
-                        let mut options = vec![
-                            ("tsserver", obj(ts)),
-                            ("disableAutomaticTypingAcquisition", Value::Bool(true)),
-                        ];
-                        if std::fs::read_to_string(root.join("package.json"))
-                            .is_ok_and(|s| vue_project(&s))
-                            && let Some(package) = lang::vue_package(home)
-                        {
-                            options.push((
-                                "plugins",
-                                array(vec![obj(vec![
-                                    ("name", s("@vue/typescript-plugin")),
-                                    ("location", s(&package.to_string_lossy())),
-                                    ("languages", array(vec![s("vue")])),
-                                ])]),
-                            ));
-                        }
-                        obj(options)
-                    }
-                    lang::Lang::Vue => obj(vec![(
-                        "typescript",
-                        obj(vec![(
-                            "tsdk",
-                            s(&command
-                                .tsserver
-                                .as_ref()
-                                .and_then(|p| p.parent())
-                                .unwrap_or(Path::new(""))
-                                .to_string_lossy()),
-                        )]),
-                    )]),
-                    lang::Lang::Cpp => obj(vec![("clangdFileStatus", bool_true())]),
-                    lang::Lang::Python | lang::Lang::Kotlin | lang::Lang::Swift => Value::Null,
-                },
+                initialization_options(language, root, home, &command),
             ),
         ]);
         let timeout = deadline.saturating_duration_since(Instant::now());
@@ -893,17 +1231,124 @@ impl Client {
         {
             *lock(&c.encoding) = enc.into();
         }
+        // `false` is how the free Intelephense says it (probed 1.14.4).
+        let offers = |name: &str| {
+            matches!(
+                result.get("capabilities").and_then(|v| v.get(name)),
+                Some(Value::Obj(_) | Value::Bool(true))
+            )
+        };
+        c.rename_provider
+            .store(offers("renameProvider"), Ordering::SeqCst);
+        c.implementation_provider
+            .store(offers("implementationProvider"), Ordering::SeqCst);
+        // The Dart server (3.14) takes no didSave and shows "Unknown method" for one.
+        // Intelephense declares no save support and takes `didSave` (measured on 1.14.4):
+        // with diagnostics.run onSave it is what makes a document diagnosed at once.
+        let mut save_support = matches!(
+            result
+                .get("capabilities")
+                .and_then(|v| v.get("textDocumentSync"))
+                .and_then(|v| v.get("save")),
+            Some(Value::Obj(_) | Value::Bool(true))
+        );
+        if language == lang::Lang::Php {
+            save_support = true;
+        }
+        c.save_support.store(save_support, Ordering::SeqCst);
         c.notify("initialized", obj(vec![]))?;
         Ok(c)
     }
     /// Why a reference search on this server would miss uses: kotlin-lsp has no
     /// project model when its build import failed or found no build system.
     pub fn model_problem(&self) -> Option<String> {
+        if let Some(index) = &self.index
+            && let Some(why) = index.problem()
+        {
+            return Some(format!(
+                "{}'s index of {} could not be built ({why}), so it would miss uses; references and rename are refused. symbols, find_symbol and edits still work; fix the toolchain (xcode-select) or search the text",
+                self.language.display(),
+                index.root().display()
+            ));
+        }
         let problem = lock(&self.state).kotlin_import.clone()??;
         Some(format!(
             "{} has no project model here ({problem}), so it would miss uses; references and rename are refused. Make the build import (a JDK the build accepts, its plugins reachable), or search the text",
             self.language.display()
         ))
+    }
+    /// Brings tocapu's own Swift index (if there is one) in line with the files on disk,
+    /// so that the server answers from the new units. `Err` when that did not finish.
+    pub fn refresh_index(&self, deadline: Instant) -> Result<(), String> {
+        let Some(index) = &self.index else {
+            return Ok(());
+        };
+        let changed = index.refresh(deadline)?;
+        if changed {
+            // The server caches the database by its modification date; this makes sure.
+            let _ = self.notify(
+                "workspace/didChangeWatchedFiles",
+                obj(vec![(
+                    "changes",
+                    array(vec![obj(vec![
+                        ("uri", s(&uri(&index.database()))),
+                        ("type", number(2)),
+                    ])]),
+                )]),
+            );
+        }
+        self.settle_new_units(deadline.min(Instant::now() + Duration::from_secs(20)));
+        Ok(())
+    }
+    /// Waits for the server to import the units written since its last one, if any.
+    pub fn settle_new_units(&self, deadline: Instant) {
+        if self
+            .index
+            .as_ref()
+            .is_some_and(|index| index.settle_needed())
+        {
+            self.settle_index(deadline);
+        }
+    }
+    /// indexstore-db imports the units swiftc wrote on a background queue, so the first
+    /// answers after a build can be partial (seen: 23 of 52 references). Asks for symbols
+    /// until two answers 300 ms apart have the same size, or the deadline passes.
+    pub fn settle_index(&self, deadline: Instant) {
+        std::thread::sleep(Duration::from_millis(400));
+        let mut last: Option<usize> = None;
+        let mut changed = Instant::now();
+        while Instant::now() < deadline {
+            let found = self.request(
+                "workspace/symbol",
+                obj(vec![("query", s("ing"))]),
+                deadline.saturating_duration_since(Instant::now()),
+            );
+            let Ok(Value::Arr(found)) = found else {
+                return;
+            };
+            match last {
+                Some(n) if n == found.len() => {
+                    if changed.elapsed() >= Duration::from_millis(300) {
+                        return;
+                    }
+                }
+                _ => {
+                    last = Some(found.len());
+                    changed = Instant::now();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    /// After tocapu's own write: index the changed files in the background, so that the
+    /// next call does not have to.
+    pub fn reindex_later(self: &Arc<Self>) {
+        if self.index.is_some() {
+            let client = Arc::clone(self);
+            std::thread::spawn(move || {
+                let _ = client.refresh_index(Instant::now() + Duration::from_secs(120));
+            });
+        }
     }
     pub fn alive(&self) -> bool {
         !self.dead.load(Ordering::SeqCst)
@@ -1013,9 +1458,10 @@ impl Client {
         let mut docs = lock(&self.docs);
         let uri = s(&uri(path));
         let used = self.doc_clock.fetch_add(1, Ordering::Relaxed);
-        if let Some((version, old, last_used)) = docs.get_mut(path) {
+        if let Some((version, old, last_used, sent_at)) = docs.get_mut(path) {
             *last_used = used;
             if old != text {
+                *sent_at = Instant::now();
                 *version += 1;
                 self.notify(
                     "textDocument/didChange",
@@ -1028,6 +1474,10 @@ impl Client {
                     ]),
                 )?;
                 *old = text.into();
+                // Intelephense keeps the symbols it read before (its `applyChanges` sets
+                // the tree state to 1 and reads nothing): they count as stale until an
+                // outline request, or a diagnosis of the file, reads them again.
+                self.definitions_changed(None, Instant::now());
                 return Ok(true);
             }
             return Ok(false);
@@ -1043,7 +1493,10 @@ impl Client {
                     )]),
                 )?;
                 docs.remove(&oldest);
+                lock(&self.state).symbols_at.remove(&oldest);
+                self.definitions_changed(None, Instant::now());
             }
+            let sent_at = Instant::now();
             self.notify(
                 "textDocument/didOpen",
                 obj(vec![(
@@ -1056,52 +1509,218 @@ impl Client {
                     ]),
                 )]),
             )?;
-            docs.insert(path.to_path_buf(), (1, text.into(), used));
+            docs.insert(path.to_path_buf(), (1, text.into(), used, sent_at));
+            // Intelephense reads the symbols of a document when it is opened (its `open`).
+            self.definitions_changed(Some(path), sent_at);
         }
         Ok(true)
+    }
+    /// A text the server was given (`path` with its symbols read at `at`, as at an open) or
+    /// lost, or a file change it was told of: what a diagnosis resolves names against.
+    fn definitions_changed(&self, path: Option<&Path>, at: Instant) {
+        let mut st = lock(&self.state);
+        st.definitions += 1;
+        if let Some(path) = path {
+            st.symbols_at.insert(path.to_path_buf(), at);
+        }
+    }
+    /// Intelephense: sends the text of an open document again, unchanged. The server parses
+    /// it again and forgets its diagnosis (its `applyChanges`: tree state 1), so the next
+    /// save (Client::saved) diagnoses it afresh; a save alone would return the one it holds.
+    pub fn touch(&self, path: &Path) -> Result<(), Error> {
+        let mut docs = lock(&self.docs);
+        let Some((version, text, _, sent_at)) = docs.get_mut(path) else {
+            return Err(Error::Other("not open".into()));
+        };
+        *version += 1;
+        *sent_at = Instant::now();
+        self.notify(
+            "textDocument/didChange",
+            obj(vec![
+                (
+                    "textDocument",
+                    obj(vec![("uri", s(&uri(path))), ("version", number(*version))]),
+                ),
+                ("contentChanges", array(vec![obj(vec![("text", s(text))])])),
+            ]),
+        )?;
+        self.definitions_changed(None, Instant::now());
+        Ok(())
+    }
+    /// Intelephense: makes the server read the symbols of every open document whose text it
+    /// has not read since that text was sent (its `readSymbols`, by an outline request:
+    /// `sync_open` and the rename tools call this before a save diagnoses the open documents
+    /// together). `skip` is diagnosed right after anyway. Returns how many were asked; a
+    /// document whose outline failed is asked again next time.
+    pub fn take_symbols(&self, deadline: Instant, skip: Option<&Path>) -> usize {
+        if self.language != lang::Lang::Php {
+            return 0;
+        }
+        let stale: Vec<PathBuf> = {
+            let docs = lock(&self.docs);
+            let st = lock(&self.state);
+            docs.iter()
+                .filter(|(p, (_, _, _, sent_at))| {
+                    Some(p.as_path()) != skip && st.symbols_at.get(*p).is_none_or(|t| t < sent_at)
+                })
+                .map(|(p, _)| p.clone())
+                .collect()
+        };
+        let mut asked = 0;
+        for path in stale {
+            if self.symbols(&path, deadline).is_ok() {
+                asked += 1;
+            }
+        }
+        asked
+    }
+    /// When the text of this open document was last sent.
+    pub fn sent_at(&self, path: &Path) -> Option<Instant> {
+        lock(&self.docs).get(path).map(|d| d.3)
     }
     /// Version of the text last sent for this file.
     pub fn version(&self, path: &Path) -> Option<u64> {
         lock(&self.docs).get(path).map(|d| d.0)
     }
-    /// Tells the server a file was written.
+    /// Tells the server a file was written, to the servers that take the notice.
     pub fn saved(&self, path: &Path) {
+        if !self.save_support.load(Ordering::SeqCst) {
+            return;
+        }
         let doc = obj(vec![("uri", s(&uri(path)))]);
         let _ = self.notify("textDocument/didSave", obj(vec![("textDocument", doc)]));
     }
     pub fn has_open_documents(&self) -> bool {
         !lock(&self.docs).is_empty()
     }
-    /// Tells a server that watches nothing itself which files other programs changed since the last call.
+    /// A file tocapu renamed on the disk itself (PHP: the file of a class-like, §3.7 step
+    /// 8). The old document is closed, the server is told of the deletion and of the new
+    /// file as for a rename by another program, and the index run that follows is waited
+    /// for. Intelephense indexes no open document (its `isDocumentOpen` check in the
+    /// handler), so the new file is opened, with `text`, only after the run, and only if
+    /// the old one was open. The snapshot of `outside_changes` is brought up to date
+    /// first, so the move is not announced twice.
+    pub fn file_moved(
+        &self,
+        old: &Path,
+        new: &Path,
+        text: &str,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let was_open = {
+            let mut docs = lock(&self.docs);
+            if docs.remove(old).is_some() {
+                self.notify(
+                    "textDocument/didClose",
+                    obj(vec![("textDocument", obj(vec![("uri", s(&uri(old)))]))]),
+                )
+                .map_err(|e| e.to_string())?;
+                lock(&self.state).symbols_at.remove(old);
+                self.definitions_changed(None, Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        {
+            let mut watched = lock(&self.watched);
+            watched.1.remove(old);
+            if let Ok(meta) = std::fs::metadata(new)
+                && let Ok(time) = meta.modified()
+            {
+                watched.1.insert(new.to_path_buf(), (time, meta.len()));
+            }
+        }
+        let event =
+            |path: &Path, kind: u64| obj(vec![("uri", s(&uri(path))), ("type", number(kind))]);
+        // Deleted 3 first: the new name may differ from the old one in case only.
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            obj(vec![("changes", array(vec![event(old, 3), event(new, 1)]))]),
+        )
+        .map_err(|e| e.to_string())?;
+        // The index run that follows changes what the open documents resolve names to.
+        self.definitions_changed(None, Instant::now());
+        lock(&self.state).index_expected = Some(Instant::now());
+        self.wait_loaded(deadline)?;
+        if was_open {
+            self.open(new, text).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    /// Tells a server that does not see itself which files other programs created, changed or
+    /// deleted since the last call (`watches`), by modification time and length. gopls,
+    /// sourcekit-lsp and basedpyright keep the old text of a closed file until the client says
+    /// so (the first two watch nothing themselves; basedpyright sees a change but not a new
+    /// file); Intelephense and bash-language-server see no file another program created,
+    /// changed or deleted after they started: such a file stays missing from their answers, or
+    /// stays in them after its deletion, until the client says so (bash-language-server: until
+    /// it is opened to the server again). The Dart server watches the files itself (measured).
+    // ponytail: walks the project on each call (143 files here: under a millisecond of stat
+    // calls per file); keep a watcher thread if a project is large enough to notice.
     fn outside_changes(&self) {
         if !watches(self.language) {
             return;
         }
         let mut watched = lock(&self.watched);
         let now = stamps(&watched.0, self.language);
-        let changes = changed_files(&watched.1, &now);
+        let changes = changed_paths(&watched.1, &now);
         if !changes.is_empty() {
             let new_or_gone = now.len() != watched.1.len()
                 || now.keys().any(|path| !watched.1.contains_key(path));
             // Before the message: its answer may come at once.
-            if self.language == lang::Lang::Swift
-                || self.language == lang::Lang::Python && new_or_gone
-            {
+            let run_expected = match self.language {
+                lang::Lang::Swift => self.index.is_none(),
+                lang::Lang::Python => new_or_gone,
+                lang::Lang::Php => {
+                    // Intelephense indexes what it is told (indexingStarted until
+                    // indexingEnded, measured), except a change to a document tocapu has open:
+                    // that it takes from the text sent (its `isDocumentOpen` check in the
+                    // handler), so no run starts for it and none is waited for.
+                    let open = lock(&self.docs);
+                    changes
+                        .iter()
+                        .any(|(path, kind)| *kind != 2 || !open.contains_key(path))
+                }
+                _ => false,
+            };
+            if run_expected {
                 lock(&self.state).index_expected = Some(Instant::now());
             }
-            let told = self.notify(
-                "workspace/didChangeWatchedFiles",
-                obj(vec![("changes", array(changes))]),
-            );
-            if told.is_err() {
-                // The old stamps stay, so the next call reports the same changes.
-                return;
-            }
-            if self.language == lang::Lang::Go {
-                if new_go_package(&watched.1, &now) {
-                    self.reload_folder(&watched.0);
+            if self.language == lang::Lang::Bash {
+                // bash-language-server (5.6) analyses what is opened to it and takes no
+                // `workspace/didChangeWatchedFiles`, so a new or changed file is opened; one
+                // deleted it keeps in its answers (nothing clears its map of parsed files), so
+                // the server is started again before the next request (Tools::cross_file_client).
+                for (path, kind) in &changes {
+                    if *kind != 3
+                        && let Ok(text) = std::fs::read_to_string(path)
+                    {
+                        let _ = self.open(path, &text);
+                    }
                 }
-                self.apply_watched(&now);
+                if changes.iter().any(|(_, kind)| *kind == 3) {
+                    self.restart_pending.store(true, Ordering::SeqCst);
+                }
+            } else {
+                let told = self.notify(
+                    "workspace/didChangeWatchedFiles",
+                    obj(vec![("changes", array(changed_files(&changes)))]),
+                );
+                if told.is_err() {
+                    // The old stamps stay, so the next call reports the same changes.
+                    return;
+                }
+                if self.language == lang::Lang::Go {
+                    if new_go_package(&watched.1, &now) {
+                        self.reload_folder(&watched.0);
+                    }
+                    self.apply_watched(&now);
+                }
+            }
+            if self.language == lang::Lang::Php {
+                // The index run changes what the open documents resolve names to.
+                self.definitions_changed(None, Instant::now());
             }
         }
         watched.1 = now;
@@ -1156,9 +1775,18 @@ impl Client {
     }
     pub fn wait_loaded(&self, deadline: Instant) -> Result<(), String> {
         self.outside_changes();
+        // The Swift index was built before the server started (src/swift.rs); the server
+        // itself indexes nothing, so there is nothing to wait for.
+        if self.index.is_some() {
+            return Ok(());
+        }
         let python = self.language == lang::Lang::Python;
         let kotlin = self.language == lang::Lang::Kotlin;
-        if self.language != lang::Lang::Rust && !python && !kotlin && !self.index_required {
+        // bash-language-server links `source`d files in one pass right after `initialized`;
+        // a request answered before its log line misses every file but the open one.
+        let bash = self.language == lang::Lang::Bash;
+        if self.language != lang::Lang::Rust && !python && !kotlin && !bash && !self.index_required
+        {
             return Ok(());
         }
         loop {
@@ -1175,13 +1803,17 @@ impl Client {
                 return Ok(());
             }
             if self.index_required {
-                let active = st.progress_tokens.iter().any(|token| match self.language {
-                    lang::Lang::Cpp => token == "backgroundIndexProgress",
-                    lang::Lang::Swift => {
-                        token.starts_with("indexing.") || token.starts_with("package-reloading.")
-                    }
-                    _ => false,
-                });
+                // Intelephense reports its index as a flag, not as a progress token.
+                let active = st.indexing
+                    || st.progress_tokens.iter().any(|token| match self.language {
+                        lang::Lang::Cpp => token == "backgroundIndexProgress",
+                        lang::Lang::Dart => token == "ANALYZING",
+                        lang::Lang::Swift => {
+                            token.starts_with("indexing.")
+                                || token.starts_with("package-reloading.")
+                        }
+                        _ => false,
+                    });
                 // sourcekit-lsp began its index 5 s after start here, and answers with a partial
                 // list until then. ponytail: fixed waits; an index that begins later is not seen.
                 let first = if self.language == lang::Lang::Swift {
@@ -1190,8 +1822,11 @@ impl Client {
                     3
                 };
                 let settled = match st.index_ended {
-                    Some(t) => t.elapsed() >= Duration::from_secs(1),
-                    None => self.spawned.elapsed() >= Duration::from_secs(first),
+                    Some(t) => t.elapsed() >= index_quiet(self.language),
+                    None => {
+                        index_searched(self.language, &st)
+                            || self.spawned.elapsed() >= Duration::from_secs(first)
+                    }
                 };
                 // After a change the index run must be seen to end; ponytail: 5 s if none starts.
                 let pending = st
@@ -1201,15 +1836,22 @@ impl Client {
                     return Ok(());
                 }
             }
+            // ponytail: Python falls back to 5 s after start, bash-language-server to 3 s
+            // after its own pass over the project, if the log line never comes
+            let fallback = match self.language {
+                lang::Lang::Python => Some(Duration::from_secs(5)),
+                lang::Lang::Bash => Some(Duration::from_secs(3)),
+                _ => None,
+            };
+            // basedpyright lists its files again after a new or deleted one (3 s at most).
             let listing = python
                 && st
                     .index_expected
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-            // ponytail: Python falls back to 5 s after start if the log line never comes
             if !self.index_required
                 && !listing
                 && (st.quiescent && st.health != "error"
-                    || python && self.spawned.elapsed() > Duration::from_secs(5))
+                    || fallback.is_some_and(|f| self.spawned.elapsed() > f))
             {
                 return Ok(());
             }
@@ -1233,9 +1875,10 @@ impl Client {
         for path in paths {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    if let Some((version, old, _)) = docs.get_mut(&path)
+                    if let Some((version, old, _, sent_at)) = docs.get_mut(&path)
                         && *old != text
                     {
+                        *sent_at = Instant::now();
                         let next = version.saturating_add(1);
                         self.notify(
                             "textDocument/didChange",
@@ -1258,10 +1901,23 @@ impl Client {
                         obj(vec![("textDocument", obj(vec![("uri", s(&uri(&path)))]))]),
                     )?;
                     docs.remove(&path);
+                    lock(&self.state).symbols_at.remove(&path);
+                    self.definitions_changed(None, Instant::now());
                 }
                 Err(e) => return Err(Error::Other(e.to_string())),
             }
         }
+        drop(docs);
+        if !changed.is_empty() {
+            self.definitions_changed(None, Instant::now());
+        }
+        // Intelephense (1.14.4) re-reads a changed document's symbols only when asked for its
+        // outline or when it diagnoses it: after the change above, a references request sent
+        // at once was answered from the old symbols (measured: 0 after a `git checkout` had
+        // restored the files). The outline is the cheap way (no diagnosis). With diagnostics
+        // on type the re-read came 1 s after every change, as a side effect; on save, only
+        // after one.
+        self.take_symbols(Instant::now() + Duration::from_secs(5), None);
         Ok(changed)
     }
     pub fn references(
@@ -1269,6 +1925,7 @@ impl Client {
         path: &Path,
         position: Value,
         deadline: Instant,
+        include_declaration: bool,
     ) -> Result<Value, Error> {
         for attempt in 0..=3 {
             let timeout = deadline.saturating_duration_since(Instant::now());
@@ -1282,7 +1939,10 @@ impl Client {
                     ("position", position.clone()),
                     (
                         "context",
-                        obj(vec![("includeDeclaration", Value::Bool(false))]),
+                        obj(vec![(
+                            "includeDeclaration",
+                            Value::Bool(include_declaration),
+                        )]),
                     ),
                 ]),
                 timeout,
@@ -1305,6 +1965,18 @@ impl Client {
             if timeout.is_zero() {
                 return Err(Error::Timeout);
             }
+            // Intelephense answers from its parse tree, reading the symbols first when the
+            // text changed since it last did (its `readyDocument(uri, 2)`): the time of the
+            // request stands for that reading, and a reading after a change counts as one
+            // (State::definitions).
+            let asked_at = Instant::now();
+            let sent_at = lock(&self.docs).get(path).map(|d| d.3);
+            let stale = sent_at.is_some_and(|s| {
+                lock(&self.state)
+                    .symbols_at
+                    .get(path)
+                    .is_none_or(|t| *t < s)
+            });
             let res = self.request(
                 "textDocument/documentSymbol",
                 obj(vec![("textDocument", obj(vec![("uri", s(&uri(path)))]))]),
@@ -1317,10 +1989,37 @@ impl Client {
                 }
                 std::thread::sleep(pause);
             } else {
-                return res;
+                if res.is_ok() {
+                    let mut st = lock(&self.state);
+                    st.symbols_at.insert(path.to_path_buf(), asked_at);
+                    if stale {
+                        st.definitions += 1;
+                    }
+                }
+                return res.map(|r| self.hierarchify(path, r));
             }
         }
         Err(Error::Timeout)
+    }
+    fn hierarchify(&self, path: &Path, result: Value) -> Value {
+        let Value::Arr(items) = &result else {
+            return result;
+        };
+        if items.is_empty()
+            || items
+                .iter()
+                .any(|i| i.get("location").is_none() || i.get("selectionRange").is_some())
+        {
+            return result;
+        }
+        let text = lock(&self.docs)
+            .get(path)
+            .map(|d| d.1.clone())
+            .unwrap_or_default();
+        let encoding = lock(&self.encoding).clone();
+        nest_flat(items, &text, &encoding)
+            .map(Value::Arr)
+            .unwrap_or(result)
     }
     pub fn status_text(&self) -> String {
         let stalled = self.out.stalled().as_secs();
@@ -1339,6 +2038,9 @@ impl Client {
         }
     }
     pub fn stop(&self) -> Option<i32> {
+        if let Some(index) = &self.index {
+            index.stop();
+        }
         let _ = self.request("shutdown", Value::Null, Duration::from_secs(2));
         let _ = self.notify("exit", Value::Null);
         let start = Instant::now();
@@ -1365,6 +2067,9 @@ unsafe extern "C" {
 }
 impl Drop for Client {
     fn drop(&mut self) {
+        if let Some(index) = &self.index {
+            index.stop();
+        }
         let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
         #[cfg(unix)]
         unsafe {
@@ -1470,6 +2175,149 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn character(position: &Value) -> u64 {
+        match position.get("character") {
+            Some(Value::Num(n)) => *n as u64,
+            other => panic!("character: {other:?}"),
+        }
+    }
+    #[test]
+    fn flat_symbols_nest_by_containment() {
+        // What bash-language-server answers: a `location` per symbol, locals of a function
+        // named as its `containerName`, and no selection range anywhere.
+        let text = "export A='a'\nfunction f() {\n  local x=1\n}\n";
+        let flat = crate::json::parse(
+            r#"[
+  {"name":"A","kind":13,"location":{"range":{"start":{"line":0,"character":7},"end":{"line":0,"character":12}}}},
+  {"name":"f","kind":12,"location":{"range":{"start":{"line":1,"character":0},"end":{"line":3,"character":1}}}},
+  {"name":"x","kind":13,"location":{"range":{"start":{"line":2,"character":8},"end":{"line":2,"character":11}}},"containerName":"f"}
+]"#,
+        )
+        .unwrap();
+        let tree = nest_flat(flat.as_array().unwrap(), text, "utf-16").unwrap();
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].str_at("name"), Some("A"));
+        let selection = tree[0].get("selectionRange").unwrap();
+        assert_eq!(character(selection.get("start").unwrap()), 7);
+        assert_eq!(character(selection.get("end").unwrap()), 8);
+        let f = &tree[1];
+        assert_eq!(f.str_at("name"), Some("f"));
+        let children = f.get("children").unwrap().as_array().unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].str_at("name"), Some("x"));
+        assert_eq!(
+            character(
+                children[0]
+                    .get("selectionRange")
+                    .unwrap()
+                    .get("start")
+                    .unwrap()
+            ),
+            8
+        );
+        // `function f() {` starts at the keyword; the name is still what gets selected.
+        assert_eq!(
+            character(f.get("selectionRange").unwrap().get("start").unwrap()),
+            9
+        );
+    }
+    #[test]
+    fn intelephense_stores_under_the_home() {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("intelephense-{}", std::process::id()));
+        let command = lang::ServerCommand {
+            program: PathBuf::from("node"),
+            args: vec![],
+            tsserver: None,
+            env: vec![],
+        };
+        let options = initialization_options(
+            lang::Lang::Php,
+            Path::new("/projects/site"),
+            &home,
+            &command,
+        );
+        let storage = options.str_at("storagePath").unwrap();
+        let global = options.str_at("globalStoragePath").unwrap();
+        assert!(Path::new(storage).starts_with(&home));
+        assert!(Path::new(global).starts_with(&home));
+        assert_ne!(storage, global);
+        assert!(Path::new(global).is_dir());
+        for plain in [lang::Lang::Python, lang::Lang::Dart] {
+            assert_eq!(
+                initialization_options(plain, Path::new("/p"), &home, &command),
+                Value::Null
+            );
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    #[test]
+    fn stamps_follow_the_files_of_the_language() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("stamps-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub/.hidden")).unwrap();
+        std::fs::write(dir.join("a.php"), "<?php").unwrap();
+        std::fs::write(dir.join("sub/b.php"), "<?php").unwrap();
+        std::fs::write(dir.join("sub/c.dart"), "").unwrap();
+        std::fs::write(dir.join("sub/.hidden/d.php"), "<?php").unwrap();
+        let php = stamps(&dir, lang::Lang::Php);
+        assert_eq!(php.len(), 2, "{php:?}");
+        assert!(php.contains_key(&dir.join("sub/b.php")));
+        assert_eq!(stamps(&dir, lang::Lang::Bash).len(), 0);
+        // A change of content changes the stamp; a new file appears; a deleted one goes.
+        std::fs::write(dir.join("sub/b.php"), "<?php echo 1;").unwrap();
+        std::fs::write(dir.join("sub/e.php"), "<?php").unwrap();
+        std::fs::remove_file(dir.join("a.php")).unwrap();
+        let after = stamps(&dir, lang::Lang::Php);
+        assert_ne!(after[&dir.join("sub/b.php")], php[&dir.join("sub/b.php")]);
+        assert!(after.contains_key(&dir.join("sub/e.php")));
+        assert!(!after.contains_key(&dir.join("a.php")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn the_servers_that_watch_nothing_are_told_of_changes() {
+        for language in [
+            lang::Lang::Swift,
+            lang::Lang::Go,
+            lang::Lang::Python,
+            lang::Lang::Php,
+            lang::Lang::Bash,
+        ] {
+            assert!(watches(language), "{}", language.name());
+        }
+        // The Dart server watches the files itself (created, changed and deleted files
+        // were seen without a notification, measured on 3.14); the other servers too.
+        for language in [
+            lang::Lang::Dart,
+            lang::Lang::Rust,
+            lang::Lang::Kotlin,
+            lang::Lang::TypeScript,
+            lang::Lang::Vue,
+            lang::Lang::Cpp,
+        ] {
+            assert!(!watches(language), "{}", language.name());
+        }
+    }
+    #[test]
+    fn intelephense_is_loaded_once_its_search_said_so() {
+        assert!(index_quiet(lang::Lang::Php).is_zero());
+        assert_eq!(index_quiet(lang::Lang::Dart), Duration::from_secs(1));
+        let mut state = State::default();
+        // No search logged yet: the fixed wait after start applies.
+        assert!(!index_searched(lang::Lang::Php, &state));
+        // The line is in, but the search it announces may still be running.
+        state.index_searched_at = Some(Instant::now());
+        assert!(!index_searched(lang::Lang::Php, &state));
+        // Half a second later the run would have begun; none did, so there is none.
+        state.index_searched_at = Some(Instant::now() - Duration::from_millis(600));
+        assert!(index_searched(lang::Lang::Php, &state));
+        // Only Intelephense says it this way, and a run that began is waited for instead.
+        assert!(!index_searched(lang::Lang::Dart, &state));
+        state.index_began = Some(Instant::now());
+        assert!(!index_searched(lang::Lang::Php, &state));
+    }
     #[test]
     fn kotlin_import_states() {
         let state = |text: &str| kotlin_import_state(&json::parse(text).unwrap());
@@ -1519,6 +2367,36 @@ mod tests {
         );
         assert!(vue_project(r#"{"dependencies":{"vue":"3"}}"#));
         assert!(!vue_project(r#"{"dependencies":{"vue-router":"4"}}"#));
+    }
+    #[test]
+    fn intelephense_clear_push_keeps_the_last_diagnosis() {
+        let file = Path::new("/p/a.php");
+        let mut st = State::default();
+        let real = json::parse(
+            r#"{"uri":"file:///p/a.php","version":3,"diagnostics":[{"message":"Undefined type 'Old'","severity":1}]}"#,
+        )
+        .unwrap();
+        diagnostics_pushed(&mut st, file, &real);
+        let items = st.diagnostics[file].clone();
+        assert_eq!(items.len(), 1);
+        assert_eq!(st.diagnostic_pushes[file], 1);
+        assert_eq!(st.diagnostic_versions[file], 3);
+        assert_eq!(st.diagnosed_with[file], st.definitions);
+        assert!(st.symbols_at.contains_key(file));
+        let pushed_at = st.diagnostic_push_at[file];
+        // Its 50-document store dropping the file is published empty with isClear: not a
+        // diagnosis, so the real one stays and counts as the one push.
+        let clear =
+            json::parse(r#"{"uri":"file:///p/a.php","diagnostics":[],"isClear":true}"#).unwrap();
+        diagnostics_pushed(&mut st, file, &clear);
+        assert_eq!(st.diagnostics[file], items);
+        assert_eq!(st.diagnostic_pushes[file], 1);
+        assert_eq!(st.diagnostic_push_at[file], pushed_at);
+        // An empty set without the mark is a diagnosis: the file is clean now.
+        let empty = json::parse(r#"{"uri":"file:///p/a.php","diagnostics":[]}"#).unwrap();
+        diagnostics_pushed(&mut st, file, &empty);
+        assert!(st.diagnostics[file].is_empty());
+        assert_eq!(st.diagnostic_pushes[file], 2);
     }
     #[test]
     fn configuration_reply() {
@@ -1604,14 +2482,14 @@ mod tests {
         let go = lang::Lang::Go;
         let before = stamps(&root, go);
         assert_eq!(before.len(), 4);
-        assert!(changed_files(&before, &stamps(&root, go)).is_empty());
+        assert!(changed_paths(&before, &stamps(&root, go)).is_empty());
         write("sub/changed.go", "longer");
         write("sub/new.go", "1");
         write("vendor/new.go", "1");
         write(".git/new.go", "1");
         write("b.py", "1");
         std::fs::remove_file(root.join("gone.go")).unwrap();
-        let mut found: Vec<_> = changed_files(&before, &stamps(&root, go))
+        let mut found: Vec<_> = changed_files(&changed_paths(&before, &stamps(&root, go)))
             .iter()
             .map(|change| {
                 let uri = change.str_at("uri").unwrap();

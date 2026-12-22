@@ -145,6 +145,39 @@ fn unit_width(c: char, encoding: &str) -> u64 {
     }
 }
 
+/// How many LSP units `text` takes up on one line.
+pub fn width(text: &str, encoding: &str) -> u64 {
+    text.chars().map(|c| unit_width(c, encoding)).sum()
+}
+
+/// The position of a byte offset, which must be a character boundary.
+/// Inside a line break, and at its end, the position is the start of the next line.
+pub fn byte_position(text: &str, byte: usize, encoding: &str) -> Option<Position> {
+    if !text.is_char_boundary(byte) {
+        return None;
+    }
+    let lines = split_lines(text);
+    for (index, line) in lines.iter().enumerate() {
+        if byte <= line.content_end {
+            let character = width(&text[line.start..byte], encoding);
+            return Some(Position {
+                line: index as u64,
+                character,
+            });
+        }
+        if byte <= line.end {
+            return Some(Position {
+                line: index as u64 + 1,
+                character: 0,
+            });
+        }
+    }
+    (byte == text.len()).then_some(Position {
+        line: lines.len() as u64,
+        character: 0,
+    })
+}
+
 fn char_offset(content: &str, character: u64, encoding: &str) -> Option<usize> {
     let mut units = 0u64;
     for (index, ch) in content.char_indices() {
@@ -285,6 +318,29 @@ fn keyword_prefix(prefix: &str, words: &[&str], many: bool) -> bool {
     parts.iter().all(|part| words.contains(part))
 }
 
+/// `export NAME=…`, `declare -r NAME=…`, `local x=1`, `function name() {`: one of the
+/// keywords, then any `-flags`, nothing else (bash-language-server 5.6 starts a variable
+/// at its name and a function at `function`).
+fn bash_prefix(prefix: &str) -> bool {
+    let text = trim_start_ws(prefix);
+    if text.is_empty() {
+        return true;
+    }
+    let mut keyword = false;
+    text.split_whitespace().all(|word| {
+        if [
+            "function", "local", "declare", "typeset", "export", "readonly",
+        ]
+        .contains(&word)
+        {
+            keyword = true;
+            true
+        } else {
+            keyword && word.starts_with('-') && word.len() > 1
+        }
+    }) && keyword
+}
+
 fn prefix_ok(prefix: &str, language: Lang) -> bool {
     match language {
         Lang::Go => keyword_prefix(prefix, &["type", "var", "const"], false),
@@ -293,24 +349,141 @@ fn prefix_ok(prefix: &str, language: Lang) -> bool {
             &["export", "default", "declare", "const", "let", "var"],
             true,
         ),
+        Lang::Php => php_prefix(prefix),
+        Lang::Dart => dart_prefix(prefix),
+        Lang::Bash => bash_prefix(prefix),
         Lang::Rust | Lang::Python | Lang::Cpp | Lang::Kotlin | Lang::Swift => {
             prefix.chars().all(horiz_ws)
         }
     }
 }
 
+/// The analysis server starts a field's or getter's range at its name, after
+/// `static final String` or `String get`, and a method's at its return type; the type
+/// may be anyone's (`List<int>`, `Map<String, int>`), and annotations count as markers.
+fn dart_prefix(prefix: &str) -> bool {
+    let rest = trim_start_ws(prefix);
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.ends_with(horiz_ws) {
+        return false;
+    }
+    let words: Vec<&str> = rest.split(horiz_ws).filter(|w| !w.is_empty()).collect();
+    for word in words {
+        if [
+            "static",
+            "final",
+            "const",
+            "late",
+            "var",
+            "get",
+            "set",
+            "external",
+            "abstract",
+            "covariant",
+            "factory",
+        ]
+        .contains(&word)
+            || word.starts_with('@')
+        {
+            continue;
+        }
+        let type_word = !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_<>?,[]()".contains(c))
+            && ![
+                "return", "case", "else", "if", "for", "while", "switch", "assert", "throw",
+                "yield", "await", "new", "print",
+            ]
+            .contains(&word);
+        if !type_word {
+            return false;
+        }
+    }
+    true
+}
+
+/// Intelephense starts a property's range at `$name`, after `private static ?Type`, and a
+/// function's at `name`, after `function`.
+fn php_prefix(prefix: &str) -> bool {
+    let rest = trim_start_ws(prefix);
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.ends_with(horiz_ws) {
+        return false;
+    }
+    let words: Vec<&str> = rest.split(horiz_ws).filter(|w| !w.is_empty()).collect();
+    if words.first() == Some(&"function") {
+        return words.len() == 1;
+    }
+    let mut typed = false;
+    for word in words {
+        if [
+            "public",
+            "private",
+            "protected",
+            "static",
+            "readonly",
+            "var",
+            "abstract",
+            "final",
+        ]
+        .contains(&word)
+        {
+            continue;
+        }
+        // One type (`string`, `?int`, `Sample\Foo`, `int|string`, `array<int, string>`) may follow.
+        if !typed
+            && !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_?\\|[],<>".contains(c))
+            && ![
+                "return", "echo", "print", "case", "throw", "new", "yield", "if", "else", "while",
+                "for", "foreach", "switch",
+            ]
+            .contains(&word)
+        {
+            typed = true;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 fn suffix_ok(suffix: &str, language: Lang) -> bool {
+    // bash-language-server (5.6) ranges a variable to the end of its assignment, so a value
+    // may follow the name; it is answered here and the arms below never see it.
+    if language == Lang::Bash {
+        let trimmed = trim_start_ws(suffix);
+        return suffix.starts_with('=') || trimmed.is_empty() || trimmed.starts_with('#');
+    }
     let rest = match language {
         Lang::Rust | Lang::Python => suffix.strip_prefix(',').unwrap_or(suffix),
-        Lang::TypeScript | Lang::Vue | Lang::Cpp => suffix.strip_prefix(';').unwrap_or(suffix),
+        Lang::TypeScript | Lang::Vue | Lang::Cpp | Lang::Php | Lang::Dart => {
+            suffix.strip_prefix(';').unwrap_or(suffix)
+        }
         Lang::Go | Lang::Kotlin | Lang::Swift => suffix,
+        Lang::Bash => suffix,
     };
     let rest = trim_start_ws(rest);
     if rest.is_empty() {
         return true;
     }
     match language {
-        Lang::Python => rest.starts_with('#'),
+        Lang::Python | Lang::Bash => rest.starts_with('#'),
+        Lang::Php => {
+            rest.starts_with("//")
+                || rest.starts_with('#')
+                || rest
+                    .strip_prefix("/*")
+                    .and_then(|s| s.split_once("*/"))
+                    .is_some_and(|(_, tail)| tail.chars().all(horiz_ws))
+        }
         Lang::Cpp => {
             rest.starts_with("//")
                 || rest
@@ -318,9 +491,13 @@ fn suffix_ok(suffix: &str, language: Lang) -> bool {
                     .and_then(|s| s.split_once("*/"))
                     .is_some_and(|(_, tail)| tail.chars().all(horiz_ws))
         }
-        Lang::Rust | Lang::Go | Lang::TypeScript | Lang::Vue | Lang::Kotlin | Lang::Swift => {
-            rest.starts_with("//")
-        }
+        Lang::Rust
+        | Lang::Go
+        | Lang::TypeScript
+        | Lang::Vue
+        | Lang::Kotlin
+        | Lang::Swift
+        | Lang::Dart => rest.starts_with("//"),
     }
 }
 
@@ -336,16 +513,22 @@ fn marker_line(line: &str, language: Lang) -> bool {
         Lang::TypeScript | Lang::Vue => text.starts_with("//") || text.starts_with('@'),
         Lang::Python => text.starts_with('#') || text.starts_with('@'),
         Lang::Cpp => text.starts_with("//"),
+        Lang::Php => text.starts_with("//") || text.starts_with('#'),
+        Lang::Dart => text.starts_with("//") || text.starts_with('@'),
         Lang::Kotlin | Lang::Swift => text.starts_with("//") || text.starts_with('@'),
+        // Not the shebang: nothing goes above it.
+        Lang::Bash => text.starts_with('#') && !text.starts_with("#!"),
     }
 }
 
 fn block_open(line: &str, language: Lang) -> bool {
     let text = trim_start_ws(line);
     match language {
-        Lang::Rust | Lang::Go | Lang::Cpp | Lang::Kotlin | Lang::Swift => text.starts_with("/*"),
+        Lang::Rust | Lang::Go | Lang::Cpp | Lang::Kotlin | Lang::Swift | Lang::Php | Lang::Dart => {
+            text.starts_with("/*")
+        }
         Lang::TypeScript | Lang::Vue => text.starts_with("/**"),
-        Lang::Python => false,
+        Lang::Python | Lang::Bash => false,
     }
 }
 
@@ -1091,6 +1274,32 @@ mod tests {
         assert!(range_bytes(input, edits[0].range, "utf-16").is_ok());
         assert!(range_bytes(input, edit(2, 3, "x").range, "utf-16").is_err());
     }
+
+    #[test]
+    fn byte_positions_in_both_encodings() {
+        let text = "é😀 foo\r\nsecond\n\rthird";
+        assert_eq!(byte_position(text, 0, "utf-16"), Some(pos(0, 0)));
+        let first_break = "é😀 foo".len();
+        assert_eq!(byte_position(text, first_break, "utf-16"), Some(pos(0, 7)));
+        assert_eq!(byte_position(text, first_break, "utf-8"), Some(pos(0, 10)));
+        // Inside the `\r\n` break.
+        assert_eq!(
+            byte_position(text, first_break + 1, "utf-16"),
+            Some(pos(1, 0))
+        );
+        let second = first_break + 2;
+        assert_eq!(byte_position(text, second, "utf-16"), Some(pos(1, 0)));
+        assert_eq!(byte_position(text, second + 3, "utf-8"), Some(pos(1, 3)));
+        assert_eq!(byte_position(text, text.len(), "utf-16"), Some(pos(3, 5)));
+        assert_eq!(byte_position(text, text.len() + 1, "utf-16"), None);
+        // Inside `é`, which is two bytes.
+        assert_eq!(byte_position(text, 1, "utf-16"), None);
+        assert_eq!(byte_position("a\n", 2, "utf-16"), Some(pos(1, 0)));
+        assert_eq!(byte_position("a\n", 3, "utf-16"), None);
+        assert_eq!(width("é😀 foo", "utf-16"), 7);
+        assert_eq!(width("é😀 foo", "utf-8"), 10);
+        assert_eq!(width("", "utf-16"), 0);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn pos(line: u64, character: u64) -> Position {
@@ -1154,6 +1363,139 @@ mod tests {
         assert_eq!(
             attach_above(&["@Annotation", "class Foo"], 1, Lang::Kotlin),
             0
+        );
+    }
+
+    #[test]
+    fn php_property_after_modifiers_and_comments() {
+        // Intelephense (1.14.4) ranges a property from `$name`, after its modifiers and type,
+        // and a function from its name; the type may be anyone's.
+        assert!(prefix_ok("    ", Lang::Php));
+        assert!(prefix_ok("    private static ?string ", Lang::Php));
+        assert!(prefix_ok("    public ", Lang::Php));
+        assert!(prefix_ok("function ", Lang::Php));
+        assert!(!prefix_ok("function f(", Lang::Php));
+        assert!(!prefix_ok("    return ", Lang::Php));
+        assert!(!prefix_ok("    string int ", Lang::Php));
+        assert!(suffix_ok(";", Lang::Php));
+        assert!(suffix_ok("; // comment", Lang::Php));
+        assert!(suffix_ok("; # comment", Lang::Php));
+        assert!(suffix_ok("; /* comment */", Lang::Php));
+        assert!(!suffix_ok("; other_code", Lang::Php));
+        let text = "<?php\nclass C {\n    private string $x = 'a'; // note\n}\n";
+        let (start, end) = at(text, 2, "$x", "utf-8");
+        let semi = at(text, 2, ";", "utf-8").0;
+        assert_eq!(
+            ok_lines(
+                text,
+                Lang::Php,
+                "utf-8",
+                range(pos(2, start), pos(2, semi)),
+                range(pos(2, start), pos(2, end)),
+                "$x"
+            ),
+            (2, 2)
+        );
+        // A range that starts below the doc comment takes the comment, and a `#` line above it, in.
+        let text = "# leading\n/** doc */\nfunction f() {}\n";
+        let (start, end) = at(text, 2, "f", "utf-8");
+        assert_eq!(
+            ok_lines(
+                text,
+                Lang::Php,
+                "utf-8",
+                range(pos(2, 0), pos(2, 15)),
+                range(pos(2, start), pos(2, end)),
+                "f"
+            ),
+            (0, 2)
+        );
+    }
+
+    #[test]
+    fn dart_field_after_type_and_annotations() {
+        // The analysis server (3.14) ranges a field from its name, after `static final String`,
+        // a getter after `String get`, and a method from its return type; types are anyone's.
+        assert!(prefix_ok("  ", Lang::Dart));
+        assert!(prefix_ok("  String ", Lang::Dart));
+        assert!(prefix_ok("  static const Map<String, int> ", Lang::Dart));
+        assert!(prefix_ok("  String get ", Lang::Dart));
+        assert!(prefix_ok("@override ", Lang::Dart));
+        assert!(!prefix_ok("  return ", Lang::Dart));
+        assert!(!prefix_ok("  String x = ", Lang::Dart));
+        assert!(suffix_ok(";", Lang::Dart));
+        assert!(suffix_ok("; // comment", Lang::Dart));
+        assert!(!suffix_ok("; other", Lang::Dart));
+        let text = "class C {\n  /// The mark.\n  String punctuation = '!'; // note\n}\n";
+        let (start, end) = at(text, 2, "punctuation", "utf-8");
+        let semi = at(text, 2, ";", "utf-8").0;
+        assert_eq!(
+            ok_lines(
+                text,
+                Lang::Dart,
+                "utf-8",
+                range(pos(2, start), pos(2, semi)),
+                range(pos(2, start), pos(2, end)),
+                "punctuation"
+            ),
+            (1, 2)
+        );
+        assert_eq!(
+            attach_above(&["@override", "void foo() {}"], 1, Lang::Dart),
+            0
+        );
+        assert_eq!(attach_above(&["/// doc", "class Foo"], 1, Lang::Dart), 0);
+    }
+
+    #[test]
+    fn bash_variable_after_keyword() {
+        // bash-language-server (5.6) ranges a variable from its name to the end of its
+        // assignment, after `export`, `declare -r`, `local`; a function from `function`.
+        assert!(prefix_ok("", Lang::Bash));
+        assert!(prefix_ok("  ", Lang::Bash));
+        assert!(prefix_ok("export ", Lang::Bash));
+        assert!(prefix_ok("declare -r ", Lang::Bash));
+        assert!(prefix_ok("  local ", Lang::Bash));
+        assert!(prefix_ok("function ", Lang::Bash));
+        assert!(!prefix_ok("-r ", Lang::Bash));
+        assert!(!prefix_ok("export -r x ", Lang::Bash));
+        assert!(!prefix_ok("  echo ", Lang::Bash));
+        assert!(suffix_ok("", Lang::Bash));
+        assert!(suffix_ok("='a'", Lang::Bash));
+        assert!(suffix_ok("=(1 2)", Lang::Bash));
+        assert!(suffix_ok("='a' # note", Lang::Bash));
+        assert!(!suffix_ok("; other", Lang::Bash));
+        let text =
+            "#!/bin/bash\nexport GREETING='hi'\n# Render it.\nrender() {\n  local who='you'\n}\n";
+        let (start, end) = at(text, 1, "GREETING", "utf-8");
+        let quote = at(text, 1, "'hi'", "utf-8").1;
+        assert_eq!(
+            ok_lines(
+                text,
+                Lang::Bash,
+                "utf-8",
+                range(pos(1, start), pos(1, quote)),
+                range(pos(1, start), pos(1, end)),
+                "GREETING"
+            ),
+            (1, 1)
+        );
+        let (start, end) = at(text, 3, "render", "utf-8");
+        assert_eq!(
+            ok_lines(
+                text,
+                Lang::Bash,
+                "utf-8",
+                range(pos(3, 0), pos(5, 1)),
+                range(pos(3, start), pos(3, end)),
+                "render"
+            ),
+            (2, 5)
+        );
+        // Nothing goes above a shebang.
+        assert_eq!(
+            attach_above(&["#!/bin/bash", "render() {"], 1, Lang::Bash),
+            1
         );
     }
 
