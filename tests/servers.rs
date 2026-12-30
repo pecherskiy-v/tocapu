@@ -409,6 +409,64 @@ fn a_changed_swift_declaration_keeps_its_unchanged_callers() {
     assert_eq!(read(&caller).matches("hail(name:").count(), 2);
 }
 
+/// A folder beside the project, files a target leaves out, and a framework of the project
+/// that the app imports.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_swift_project_is_what_its_file_says() {
+    let (home, project, _cleanup) = place("swift-file");
+    if !installed("swift", &home) {
+        return;
+    }
+    write(
+        &project.join("ios/project.yml"),
+        "name: App\ntargets:\n  App:\n    type: application\n    platform: macOS\n    sources:\n      - path: Sources\n        excludes: [Old]\n      - ../Shared\n    dependencies:\n      - target: Kit\n  Kit:\n    type: framework\n    platform: macOS\n    sources: [Kit]\n",
+    );
+    write(
+        &project.join("Shared/s.swift"),
+        "func shared() -> Int { 1 }\n",
+    );
+    write(
+        &project.join("ios/Kit/k.swift"),
+        "public func kit() -> Int { 1 }\n",
+    );
+    write(
+        &project.join("ios/Sources/a.swift"),
+        "import Kit\nfunc twice() -> Int { shared() + kit() }\n",
+    );
+    write(
+        &project.join("ios/Sources/Old/a_old.swift"),
+        "func twice() -> Int { 0 }\nfunc old() -> Int { twice() }\n",
+    );
+    let mut front = Front::start(&project, &home);
+    let mut has = |tool: &str, args: &str, what: &str| {
+        let answer = asked(&mut front, tool, args);
+        assert!(answer.contains(what), "{tool} {args}: {answer}");
+    };
+    for file in ["ios/Sources/a.swift", "ios/Sources/Old/a_old.swift"] {
+        has(
+            "diagnostics",
+            &format!(r#"{{"path":"{file}"}}"#),
+            "no errors",
+        );
+    }
+    has(
+        "references",
+        r#"{"name":"kit","path":"ios/Kit/k.swift"}"#,
+        "ios/Sources/a.swift",
+    );
+    has(
+        "rename",
+        r#"{"name":"shared","path":"Shared/s.swift","new_name":"common"}"#,
+        "2 edits in 2 files",
+    );
+    has(
+        "rename",
+        r#"{"name":"twice","path":"ios/Sources/a.swift","new_name":"double"}"#,
+        "1 edits in 1 files",
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn swift_targets_are_told_apart() {

@@ -1448,6 +1448,11 @@ impl Client {
         self.settle_new_units(deadline.min(Instant::now() + Duration::from_secs(20)));
         Ok(())
     }
+    pub fn stop_indexing(&self) {
+        if let Some(index) = &self.index {
+            index.stop();
+        }
+    }
     /// Tells the server of files that were added, removed or moved to another target, without
     /// waiting for the index: diagnostics need no more.
     pub fn refresh_database(&self) {

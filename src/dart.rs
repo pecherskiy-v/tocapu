@@ -15,20 +15,51 @@
 //! than a plugin.
 
 use crate::json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const OPTIONS: &str = "analysis_options.yaml";
 /// Includes followed from one file to the next.
 const INCLUDE_DEPTH: usize = 10;
+/// Files read for one options file. Links can give one file any number of paths.
+const INCLUDE_FILES: usize = 1000;
 
 /// Why the Dart server is not run in `root`: a plugin the project names, and no word of the
-/// user's. Asked before the start and before every request (tools.rs).
+/// user's. Asked before the start.
 pub fn refusal(root: &Path, home: &Path) -> Option<String> {
+    refused(root, home, below)
+}
+/// The same for a server that runs, before every request. The options files known are read
+/// each time; the walk through all folders, which finds new ones, is made again only after
+/// 20 times as long as it took: it is seconds in a project with a link to a large folder.
+/// (The server itself starts a new plugin at once; this check only ends it afterwards.)
+pub fn refusal_again(root: &Path, home: &Path) -> Option<String> {
+    type Known = HashMap<PathBuf, (Instant, Duration, Vec<PathBuf>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    refused(root, home, |root| {
+        let before = known().as_ref().and_then(|k| k.get(root).cloned());
+        if let Some((at, took, files)) = before
+            && at.elapsed() < took * 20
+        {
+            return files;
+        }
+        let start = Instant::now();
+        let files = below(root);
+        known().get_or_insert_default().insert(
+            root.to_path_buf(),
+            (Instant::now(), start.elapsed(), files.clone()),
+        );
+        files
+    })
+}
+fn refused(root: &Path, home: &Path, below: impl Fn(&Path) -> Vec<PathBuf>) -> Option<String> {
     if crate::lang::config_flag(home, "dart.use_project_plugins") == Some(true) {
         return None;
     }
-    let found = declared(root)?;
+    let found = declared_in(root, below)?;
     Some(format!(
         "{} names {}, and the Dart analysis server would run it; nothing is started. For projects you trust, write `dart.use_project_plugins = true` in {}",
         found.file.display(),
@@ -48,24 +79,23 @@ pub struct Declaration {
 /// the nearest one from the root upward (the server looks up to the top of the file
 /// system, measured), then every one below the root. A file in a folder without one takes
 /// the nearest above it, which is in the list already.
+#[cfg(test)]
 pub fn declared(root: &Path) -> Option<Declaration> {
+    declared_in(root, below)
+}
+fn declared_in(root: &Path, below: impl Fn(&Path) -> Vec<PathBuf>) -> Option<Declaration> {
     let top = root.ancestors().last().unwrap_or(root).to_path_buf();
-    let mut seen = BTreeSet::new();
-    let above = root.ancestors().find_map(|dir| {
-        dir.join(OPTIONS)
-            .symlink_metadata()
-            .ok()
-            .map(|_| dir.join(OPTIONS))
+    // A folder of that name is no options file, and the server looks on above it.
+    let above = root.ancestors().map(|dir| dir.join(OPTIONS)).find(|file| {
+        file.symlink_metadata().is_ok() && !std::fs::metadata(file).is_ok_and(|meta| meta.is_dir())
     });
+    // What was read for one options file says nothing for the next: an include leads where
+    // the package list nearest to the first file of the chain says.
     let from = |file: &Path| file.parent().unwrap_or(root).to_path_buf();
-    if let Some(file) = above
-        && let Some(found) = declares(&from(&file), &file, &top, &mut seen, 0)
-    {
-        return Some(found);
-    }
-    below(root)
-        .iter()
-        .find_map(|file| declares(&from(file), file, &top, &mut seen, 0))
+    let read = |file: &Path| declares(&from(file), file, &top, &mut BTreeSet::new(), 0);
+    above
+        .and_then(|file| read(&file))
+        .or_else(|| below(root).iter().find_map(|file| read(file)))
 }
 
 /// Every folder below `root` that has an options file, in a stable order. Hidden folders
@@ -129,8 +159,15 @@ fn declares(
             what: "plugins, or none: more includes than tocapu follows".to_owned(),
         });
     }
-    if !seen.insert(real.clone()) {
+    // By the path it is reached with, which the relative includes in it start from.
+    if !seen.insert(file.to_path_buf()) {
         return None;
+    }
+    if seen.len() > INCLUDE_FILES {
+        return Some(Declaration {
+            file: real,
+            what: "plugins, or none: more includes than tocapu follows".to_owned(),
+        });
     }
     // A folder of that name is not an options file; a link to one is read as the server
     // does (through `metadata`), and refused by `project_text` below.
@@ -254,11 +291,7 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
             if entry != name {
                 continue;
             }
-            let Some(root_uri) = package
-                .get("rootUri")
-                .and_then(Value::as_str)
-                .or_else(|| package.get("rootPath").and_then(Value::as_str))
-            else {
+            let Some(root_uri) = package.get("rootUri").and_then(Value::as_str) else {
                 continue;
             };
             // As pub writes it, relative to the list's own folder.
@@ -1230,5 +1263,80 @@ formatter:
             let found = declared_at(&root).unwrap();
             assert!(found.what.contains("not a regular file"), "{}", found.what);
         }
+    }
+
+    /// One file included by two projects, each with a package list of its own.
+    #[test]
+    fn an_include_is_followed_for_each_options_file() {
+        let t = Temp::new();
+        let list = |package: &str| {
+            format!(r#"{{"packages": [{{"name": "p", "rootUri": "../../{package}"}}]}}"#)
+        };
+        t.write("proj/shared.yaml", "include: package:p/x.yaml\n");
+        t.write("proj/good/x.yaml", "linter:\n");
+        let evil = t.write("proj/evil/x.yaml", "plugins:\n  a: ^1\n");
+        for (app, package) in [("a", "good"), ("b", "evil")] {
+            t.write(
+                &format!("proj/{app}/analysis_options.yaml"),
+                "include: ../shared.yaml\n",
+            );
+            t.write(
+                &format!("proj/{app}/.dart_tool/package_config.json"),
+                &list(package),
+            );
+        }
+        let found = declared_at(&t.0.join("proj")).map(|d| d.file);
+        assert_eq!(found, Some(canon(&evil)));
+    }
+
+    #[test]
+    fn a_folder_named_as_the_options_file_hides_none_above() {
+        let t = Temp::new();
+        let evil = t.write("analysis_options.yaml", "plugins:\n  a: ^1\n");
+        std::fs::create_dir_all(t.0.join("proj/analysis_options.yaml")).unwrap();
+        let found = declared_at(&t.0.join("proj")).map(|d| d.file);
+        assert_eq!(found, Some(canon(&evil)));
+    }
+
+    /// Dart passes over an entry without `rootUri`, and takes the next of that name.
+    #[test]
+    fn root_path_is_no_root_uri() {
+        let t = Temp::new();
+        t.write("good/x.yaml", "linter:\n");
+        t.write("evil/x.yaml", "plugins:\n  a: ^1\n");
+        t.write("analysis_options.yaml", "include: package:p/x.yaml\n");
+        t.write(
+            ".dart_tool/package_config.json",
+            r#"{"packages": [{"name": "p", "rootPath": "../good"}, {"name": "p", "rootUri": "../evil"}]}"#,
+        );
+        assert!(declared_at(&t.0).is_some());
+    }
+
+    /// Links to its own folder give a file ever new paths: the reading ends all the same.
+    #[cfg(unix)]
+    #[test]
+    fn includes_through_links_end() {
+        let t = Temp::new();
+        let mut text = "include:\n".to_owned();
+        for n in 0..6 {
+            std::os::unix::fs::symlink(".", t.0.join(format!("l{n}"))).unwrap();
+            text.push_str(&format!("  - l{n}/analysis_options.yaml\n"));
+        }
+        t.write("analysis_options.yaml", &text);
+        let what = declared_at(&t.0).unwrap().what;
+        assert!(what.contains("more includes"), "{what}");
+    }
+
+    /// The walk is kept for a while; what the known files say is read each time.
+    #[test]
+    fn a_plugin_named_later_is_seen_at_once() {
+        let t = Temp::new();
+        let home = t.0.join("home");
+        let proj = t.0.join("proj");
+        t.write("proj/analysis_options.yaml", "linter:\n");
+        t.write("proj/sub/analysis_options.yaml", "linter:\n");
+        assert_eq!(refusal_again(&proj, &home), None);
+        t.write("proj/sub/analysis_options.yaml", "plugins:\n  a: ^1\n");
+        assert!(refusal_again(&proj, &home).is_some());
     }
 }

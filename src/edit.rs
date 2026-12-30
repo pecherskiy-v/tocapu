@@ -914,6 +914,25 @@ fn remove_stale(dir: &Path, file_name: &str) {
     }
 }
 
+/// Renames a file, but never over another one: it may have appeared since it was looked
+/// for. A link fails where the name is taken, in one step; a file system without links
+/// gets a look and a rename. Two names of one file (another case) are a plain rename.
+pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if crate::php::same_file(from, to) {
+        return std::fs::rename(from, to);
+    }
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
+            let _ = std::fs::remove_file(to);
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if std::fs::symlink_metadata(to).is_ok() => {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        }
+        Err(_) => std::fs::rename(from, to),
+    }
+}
+
 fn rename_over(tmp: &Path, dest: &Path) -> bool {
     let started = Instant::now();
     let mut pause = 50u64;
@@ -2057,5 +2076,21 @@ mod tests {
         );
         assert_eq!(out.file, "func F() {\n}\n\nfunc H() {}\nfunc G() {}\n");
         assert_eq!(out.line, "inserted 1 lines after F, p.go 4-4");
+    }
+
+    #[test]
+    fn a_move_takes_no_other_files_name() {
+        let dir = std::env::temp_dir().join(format!("tocapu-move-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("A.php"), dir.join("B.php"), dir.join("C.php"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        assert!(move_file(&a, &b).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+        move_file(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "a");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

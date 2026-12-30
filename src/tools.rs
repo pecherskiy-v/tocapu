@@ -257,6 +257,8 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     };
     let mut nearest = None;
     let mut workspace = None;
+    // Python: the outermost folder with any project file at all.
+    let mut widest: Option<PathBuf> = None;
     let git_above = dir
         .ancestors()
         .take_while(|p| p.starts_with(session))
@@ -265,6 +267,9 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     let stop = git_above.as_deref().unwrap_or(session);
     loop {
         let markers = language.markers();
+        if language == Lang::Python && crate::python::has_requirements(dir) {
+            widest = Some(dir.to_path_buf());
+        }
         if markers.iter().any(|m| dir.join(m).is_file())
             || language == Lang::Python && crate::python::own_project(dir)
         {
@@ -293,12 +298,22 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
             None => break,
         }
     }
-    let found = workspace.or(nearest);
+    let mut found = workspace.or(nearest);
     // pyproject.toml and pyrightconfig.json bound a Python root, setup.py and requirements.txt
     // only with an environment or a `src/` of their own: a tool folder inside
     // a repository that has setup.py or requirements.txt is imported as a package from the
     // repository root (`tools.audio`), and a server started in it would never see
     // the tests beside it. With neither, the git root (the `stop` directory) is the root.
+    // It is too where the folder found is only one of those with such a file and the code
+    // around it imports it by its path from there (`lib.core`): a file says what a folder
+    // may be, an import what it is.
+    if let (Some(inner), Some(widest)) = (&found, &widest)
+        && inner.starts_with(widest)
+        && inner != dir
+        && crate::python::imported_from(dir, inner)
+    {
+        found = Some(dir.to_path_buf());
+    }
     // A language without project files (shell scripts) has its root there too; nothing is
     // missing then.
     let missing = found.is_none() && !language.markers().is_empty();
@@ -517,6 +532,21 @@ impl Shared {
             );
         }
     }
+    /// Ends the swiftc runs of the Swift indexes, and with them the calls that wait for one:
+    /// a first index takes longer than a stop should.
+    pub fn stop_indexing(&self) {
+        for (key, entry) in lock(&self.servers).iter() {
+            if key.1 != Lang::Swift {
+                continue;
+            }
+            if let Some(start) = &entry.starting {
+                start.cancel.store(true, Ordering::SeqCst);
+            }
+            if let Some(client) = &entry.client {
+                client.stop_indexing();
+            }
+        }
+    }
     pub fn stop(&self) {
         let mut map = lock(&self.servers);
         self.stopping.store(true, Ordering::SeqCst);
@@ -657,6 +687,11 @@ impl Tools {
     fn client(&self, root: &Path, language: Lang, deadline: Instant) -> Result<Arc<Client>, Error> {
         let key = (root.to_path_buf(), language);
         let mut waiting: Option<Arc<Starting>> = None;
+        // Read before the servers are locked: a look at a large project must not hold up the
+        // calls of other languages. A start looks for itself (`lang::locate`).
+        let plugin = (language == Lang::Dart)
+            .then(|| crate::dart::refusal_again(root, &self.shared.home))
+            .flatten();
         loop {
             let now = Instant::now();
             if let Some(start) = &waiting
@@ -703,9 +738,8 @@ impl Tools {
                     continue;
                 }
                 // The project may name a plugin since the start: the server is stopped then.
-                if language == Lang::Dart
+                if let Some(why) = &plugin
                     && e.client.is_some()
-                    && let Some(why) = crate::dart::refusal(root, &self.shared.home)
                 {
                     let client = e.client.take();
                     drop(map);
@@ -713,7 +747,7 @@ impl Tools {
                         self.shared.event("stopped (a plugin is named)", &key);
                         client.stop();
                     }
-                    return Err(Error::Other(why));
+                    return Err(Error::Other(why.clone()));
                 }
                 if let Some(c) = &e.client {
                     if c.alive() {
@@ -2003,7 +2037,7 @@ impl Tools {
             .as_ref()
             .and_then(|m| files.iter().position(|f| f.file == m.from));
         if let Some(moved) = &moved {
-            if let Err(e) = std::fs::rename(&moved.from, &moved.to) {
+            if let Err(e) = crate::edit::move_file(&moved.from, &moved.to) {
                 let (restored, failed) = undo_rename(&files, &written, None);
                 let suffix = restore_note(&restored, &failed);
                 return Err(format!(
@@ -2629,7 +2663,7 @@ fn undo_rename(
 ) -> (Vec<String>, Vec<String>) {
     let mut restored = Vec::new();
     let mut failed = Vec::new();
-    let name_back = moved.is_none_or(|m| std::fs::rename(&m.to, &m.from).is_ok());
+    let name_back = moved.is_none_or(|m| crate::edit::move_file(&m.to, &m.from).is_ok());
     if let Some(moved) = moved
         && !name_back
     {
@@ -2921,7 +2955,7 @@ const SKIP_DIRS: [&str; 9] = [
 /// Whether a folder is left out: one of those, a Python environment under any name, or the
 /// `var` and `cache` a PHP framework writes beside composer.json (elsewhere those names are
 /// a project's own: Go's `internal/cache`).
-fn skipped_dir(path: &Path) -> bool {
+pub(crate) fn skipped_dir(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     SKIP_DIRS.contains(&name.as_ref())
         || path.join("pyvenv.cfg").is_file()
@@ -3123,8 +3157,8 @@ fn scan_names(
                         .unwrap_or_default();
                     let file_line = file_name_here
                         && file_name.is_some_and(|f| crate::php::holds_file_name(content, f));
-                    if let Some(first) = uses.first() {
-                        let indent = content.len() - content.trim_start().len();
+                    let indent = content.len() - content.trim_start().len();
+                    for first in &uses {
                         scan.uses.push(UseSite {
                             path: path.clone(),
                             rel: rel.clone(),
@@ -3132,7 +3166,11 @@ fn scan_names(
                             text: shortened(content.trim(), first - indent),
                             byte: start + first,
                         });
-                    } else if !file_line && names && has_word(content, name, language == Lang::Php)
+                    }
+                    if uses.is_empty()
+                        && !file_line
+                        && names
+                        && has_word(content, name, language == Lang::Php)
                     {
                         scan.leftovers.push((rel.clone(), line_number));
                     }
@@ -3257,6 +3295,8 @@ fn resolved_uses(
             left(&mut out);
         }
     }
+    // Of several uses on one line, the line is said once.
+    out.dedup_by(|a, b| (&a.0, a.1) == (&b.0, b.1));
     out
 }
 
@@ -3282,6 +3322,15 @@ fn definition_locations(result: &Value) -> Vec<(PathBuf, crate::edit::Range)> {
 /// template or configuration file as well (§3.7).
 fn scanned_for_names(path: &Path, language: Lang) -> bool {
     if Lang::from_path(path) == Some(language) {
+        return true;
+    }
+    // A component that uses a module, with or without a server that could read it.
+    if matches!(language, Lang::TypeScript | Lang::Vue)
+        && (Lang::from_path(path).is_some_and(|l| matches!(l, Lang::TypeScript | Lang::Vue))
+            || path
+                .extension()
+                .is_some_and(|e| e == "svelte" || e == "astro"))
+    {
         return true;
     }
     language == Lang::Php
@@ -3985,7 +4034,13 @@ fn pull_diagnostic(client: &Client, file: &Path, deadline: Instant) -> Result<Va
             )]),
             remaining,
         );
-        if matches!(result, Err(Error::Rpc(-32801 | -32802, _))) && attempt < 3 {
+        // sourcekit-lsp says "Internal SourceKit error" while it takes in a changed database.
+        let again = match &result {
+            Err(Error::Rpc(-32801 | -32802, _)) => true,
+            Err(Error::Rpc(_, message)) => message.contains("Internal SourceKit error"),
+            _ => false,
+        };
+        if again && attempt < 3 {
             let pause = Duration::from_millis(200);
             if pull_deadline.saturating_duration_since(Instant::now()) < pause {
                 result = Err(Error::Timeout);
@@ -7255,6 +7310,19 @@ let b = OldName
     }
 
     #[test]
+    fn components_are_searched_for_typescript_names() {
+        let t = Temp::new();
+        for file in ["a.ts", "b.vue", "c.svelte", "d.py"] {
+            std::fs::write(t.0.join(file), "greet()\n").unwrap();
+        }
+        let files: Vec<String> = leftover_lines(&t.0, Lang::TypeScript, "greet")
+            .into_iter()
+            .map(|(file, _)| file)
+            .collect();
+        assert_eq!(files, ["a.ts", "b.vue", "c.svelte"]);
+    }
+
+    #[test]
     fn server_root_python_projects_of_their_own() {
         let t = Temp::new();
         std::fs::create_dir(t.0.join(".git")).unwrap();
@@ -7263,14 +7331,15 @@ let b = OldName
         std::fs::create_dir_all(backend.join("tests")).unwrap();
         let root = |file: &str| server_root(&backend.join(file), &t.0, Lang::Python);
         assert_eq!(root("tests/test_core.py"), (t.0.clone(), true));
-        // `src/` beside requirements.txt alone is not installed from there.
-        std::fs::write(backend.join("requirements.txt"), "").unwrap();
-        assert_eq!(root("tests/test_core.py"), (t.0.clone(), true));
-        std::fs::write(backend.join("setup.py"), "").unwrap();
-        for file in ["src/acme/core.py", "tests/test_core.py"] {
-            assert_eq!(root(file), (backend.clone(), false));
+        for marker in ["requirements.txt", "setup.py"] {
+            std::fs::write(backend.join(marker), "").unwrap();
+            for file in ["src/acme/core.py", "tests/test_core.py"] {
+                assert_eq!(root(file), (backend.clone(), false));
+            }
+            std::fs::remove_file(backend.join(marker)).unwrap();
         }
-        std::fs::remove_file(backend.join("setup.py")).unwrap();
+        std::fs::write(backend.join("requirements.txt"), "").unwrap();
+        std::fs::remove_dir_all(backend.join("src")).unwrap();
         // An environment of its own.
         std::fs::create_dir(backend.join(".venv")).unwrap();
         assert_eq!(root("app.py"), (t.0.clone(), true));
@@ -7278,6 +7347,75 @@ let b = OldName
         assert_eq!(root("app.py"), (backend.clone(), false));
         std::fs::write(t.0.join("pyproject.toml"), "").unwrap();
         assert_eq!(root("app.py"), (t.0.clone(), false));
+    }
+
+    /// Which folder is the root when a project file stands in more than one, or in one that
+    /// may be a tool folder: how the code around it imports it says so.
+    #[test]
+    fn server_root_python_follows_the_imports() {
+        let root = |files: &[(&str, &str)], file: &str| {
+            let t = Temp::new();
+            std::fs::create_dir(t.0.join(".git")).unwrap();
+            for (path, text) in files {
+                std::fs::create_dir_all(t.0.join(path).parent().unwrap()).unwrap();
+                std::fs::write(t.0.join(path), text).unwrap();
+            }
+            let (root, _) = server_root(&t.0.join(file), &t.0, Lang::Python);
+            root.strip_prefix(&t.0)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let inner = [
+            ("requirements.txt", ""),
+            ("lib/pyproject.toml", ""),
+            ("lib/core.py", ""),
+        ];
+        let with = |test: &'static str| {
+            let mut files = inner.to_vec();
+            files.push(("tests/test_core.py", test));
+            root(&files, "lib/core.py")
+        };
+        for test in [
+            "from lib.core import x\n",
+            "import os, lib.core as c\n",
+            "from lib import (  # all\n    other,\n    core,\n)\n",
+            "from lib import \\\n    core\n",
+        ] {
+            assert_eq!(with(test), "", "{test}");
+        }
+        for test in [
+            "from core import x\n",
+            // Not there: an installed package of the same name.
+            "from lib.other import x\n",
+            "import lib\n",
+            "from .lib.core import x\n",
+            "from library.core import x\n",
+            "# from lib.core import x\n",
+        ] {
+            assert_eq!(with(test), "lib", "{test}");
+        }
+        let nested = [
+            ("setup.py", ""),
+            ("lib/setup.py", ""),
+            ("lib/src/core.py", ""),
+            ("tests/test_core.py", "from lib.src.core import x\n"),
+        ];
+        assert_eq!(root(&nested, "lib/src/core.py"), "");
+        // A package named as its folder.
+        let named = [
+            ("lib/setup.py", ""),
+            ("lib/src/lib/core.py", ""),
+            ("lib/tests/test_core.py", "from lib.core import x\n"),
+        ];
+        assert_eq!(root(&named, "lib/src/lib/core.py"), "lib");
+        let tool = [
+            ("tools/audio/requirements.txt", ""),
+            ("tools/audio/src/core.py", ""),
+            ("tests/test_core.py", "from tools.audio.src import core\n"),
+        ];
+        assert_eq!(root(&tool, "tools/audio/src/core.py"), "");
+        assert_eq!(root(&tool[..2], "tools/audio/src/core.py"), "tools/audio");
     }
 
     #[test]

@@ -234,7 +234,7 @@ pub fn moved_file(file: &Path, old: &str, new: &str) -> Result<Option<PathBuf>, 
 
 /// Whether two paths name one file: the same file under another case, on a file system
 /// that compares names without case.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -485,6 +485,7 @@ pub fn plan(
             .get("range")
             .and_then(crate::tools::lsp_range)
             .ok_or_else(|| fail("a reference has no range".into()))?;
+        let stated = range;
         let key = (
             path.clone(),
             [
@@ -501,9 +502,26 @@ pub fn plan(
             let text = read(&path).map_err(fail)?;
             plan.texts.insert(path.clone(), text);
         }
-        let text = &plan.texts[&path];
+        // The edits are made in the text without its byte order mark, which a server may
+        // count as the first character of the file.
+        let whole = &plan.texts[&path];
+        let text = whole.strip_prefix('\u{feff}').unwrap_or(whole);
+        let marked = text.len() < whole.len() && range.start.line == 0 && range.end.line == 0;
+        let holds = |range| {
+            crate::edit::range_bytes(text, range, encoding)
+                .is_ok_and(|(a, b)| name_at(&text[a..b], old, encoding) != NameAt::Other)
+        };
+        let range = match range.start.character.checked_sub(1) {
+            Some(start) if marked && !holds(range) => {
+                let mut without = range;
+                without.start.character = start;
+                without.end.character = range.end.character.saturating_sub(1);
+                if holds(without) { without } else { range }
+            }
+            _ => range,
+        };
         let (a, b) = crate::edit::range_bytes(text, range, encoding).map_err(fail)?;
-        if path == declaring && encloses(range, selection) {
+        if path == declaring && (encloses(range, selection) || encloses(stated, selection)) {
             declaration = true;
         }
         match edit_at(range, &text[a..b], old, new, encoding) {
@@ -670,14 +688,59 @@ pub fn declaration_parents(clause: &str) -> Vec<(String, usize)> {
     out
 }
 
-/// `text` with comments and the insides of strings as spaces, byte for byte as long.
+/// The length of a heredoc or nowdoc at the start of `rest`, up to the end of its closing
+/// word (which may be indented); all of `rest` when it is not closed.
+fn heredoc(rest: &[u8]) -> Option<usize> {
+    let blank = |b: &&u8| matches!(b, b' ' | b'\t');
+    let open = rest.strip_prefix(b"<<<")?;
+    let open = &open[open.iter().take_while(blank).count()..];
+    let quoted = open.first().is_some_and(|b| matches!(b, b'\'' | b'"'));
+    let open = &open[usize::from(quoted)..];
+    let word = &open[..open.iter().take_while(|b| ident_byte(**b)).count()];
+    if word.is_empty() || word[0].is_ascii_digit() {
+        return None;
+    }
+    let mut at = rest.len() - open.len();
+    while let Some(line) = rest[at..].iter().position(|b| matches!(b, b'\n' | b'\r')) {
+        at += line + 1;
+        let start = at + rest[at..].iter().take_while(blank).count();
+        if rest[start..].starts_with(word)
+            && !rest.get(start + word.len()).is_some_and(|b| ident_byte(*b))
+        {
+            return Some(start + word.len());
+        }
+    }
+    Some(rest.len())
+}
+
+/// `text` with comments, the insides of strings and what stands outside of `<?php … ?>` as
+/// spaces, byte for byte as long.
 fn blanked(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0;
+    let tag = |rest: &[u8]| rest.windows(2).position(|w| w == b"<?");
+    // A piece of code without a tag is PHP.
+    let mut outside = tag(bytes).is_some();
     while i < bytes.len() {
         let rest = &bytes[i..];
-        let end = if rest.starts_with(b"/*") {
+        if !outside && rest.starts_with(b"?>") {
+            outside = true;
+            i += 2;
+            continue;
+        }
+        let end = if outside {
+            outside = false;
+            match tag(rest) {
+                Some(0) => {
+                    i += 2;
+                    continue;
+                }
+                at => at.map_or(bytes.len(), |n| i + n + 2),
+            }
+        } else if let Some(length) = heredoc(rest) {
+            i + length
+        } else if rest.starts_with(b"/*") {
             rest.windows(2)
                 .skip(2)
                 .position(|w| w == b"*/")
@@ -690,7 +753,7 @@ fn blanked(text: &str) -> String {
             // `?>` ends PHP, and the comment with it.
             let php = rest[..line].windows(2).position(|w| w == b"?>");
             i + php.unwrap_or(line)
-        } else if matches!(rest[0], b'\'' | b'"') {
+        } else if matches!(rest[0], b'\'' | b'"' | b'`') {
             let mut n = 1;
             while n < rest.len() && rest[n] != rest[0] {
                 n += if rest[n] == b'\\' { 2 } else { 1 };
@@ -1419,5 +1482,64 @@ mod tests {
         ] {
             assert!(!holds_file_name(line, name), "{line}");
         }
+    }
+
+    #[test]
+    fn children_behind_a_heredoc_or_html() {
+        for text in [
+            "<?php\n$a = <<<EOT\nit's {$x}\n  EOT;\nclass D extends C {}\n",
+            "<?php\n$a = <<<'EOT'\nit's\nEOTX\nEOT;\nclass D extends C {}\n",
+            "<?php\nf(<<<\"A\"\n\"\nA, 1);\nclass D extends C {}\n",
+            "<p>it's</p>\n<?php class D extends C {}\n",
+            "<?php f(); ?>\nit's\n<?php class D extends C {}\n",
+            "<?php $a = 1 << 2; $b = `ls '`; class D extends C {}\n",
+        ] {
+            let at = text.rfind("C {").unwrap();
+            assert_eq!(child_declaration(text, at).as_deref(), Some("D"), "{text}");
+        }
+        let text = "<?php\n$a = <<<EOT\nclass D extends C {\nEOT;\n";
+        assert_eq!(child_declaration(text, text.rfind("C {").unwrap()), None);
+    }
+
+    /// The first line of a file with a byte order mark, by a server that counts the mark
+    /// and by one that does not.
+    #[test]
+    fn a_byte_order_mark_shifts_no_edit() {
+        let dir = std::env::temp_dir().join(format!("tocapu-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = crate::tools::canonical(&dir).unwrap().join("a.php");
+        let line = "<?php function old() {} old();";
+        std::fs::write(&file, format!("\u{feff}{line}\n")).unwrap();
+        let position = |character: u64| Position { line: 0, character };
+        for counted in [0, 1] {
+            let locations: Vec<Value> = [15u64, 24]
+                .iter()
+                .map(|n| {
+                    let (n, end) = (n + counted, n + counted + 3);
+                    crate::json::parse(&format!(
+                        r#"{{"uri": "{}", "range": {{"start": {{"line": 0, "character": {n}}}, "end": {{"line": 0, "character": {end}}}}}}}"#,
+                        crate::lsp::uri(&file)
+                    ))
+                    .unwrap()
+                })
+                .collect();
+            let plan = plan(
+                &locations,
+                file.parent().unwrap(),
+                &file,
+                Range {
+                    start: position(15),
+                    end: position(18),
+                },
+                "old",
+                "new",
+                "utf-16",
+                |p| std::fs::read_to_string(p).map_err(|e| e.to_string()),
+            )
+            .unwrap();
+            let edited = crate::edit::apply_text_edits(line, &plan.edits[&file], "utf-16");
+            assert_eq!(edited.unwrap(), "<?php function new() {} new();");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

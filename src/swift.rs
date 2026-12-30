@@ -22,7 +22,7 @@
 //! where it sees none of the project's, unless `swift.use_build_server = true` (§6.4).
 
 use crate::json::{self, Value};
-use crate::xcode::{Group, Layout, Objects, Target, interface, layout};
+use crate::xcode::{Group, Layout, Objects, Source, Target, interface, layout};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -90,18 +90,42 @@ pub fn root(file: &Path, session: &Path) -> PathBuf {
         .find(|p| p.join(".git").exists())
         .map_or_else(|| session.to_path_buf(), Path::to_path_buf);
     let mut dir = start.clone();
-    loop {
-        if READ_BY_SERVER.iter().any(|m| dir.join(m).is_file()) || xcode_project(&dir) {
+    let nearest = loop {
+        if READ_BY_SERVER.iter().any(|m| dir.join(m).is_file()) {
             return dir;
         }
+        if xcode_project(&dir) {
+            break Some(dir);
+        }
         if dir == stop {
-            return stop;
+            break None;
         }
         match dir.parent() {
             Some(parent) => dir = parent.to_path_buf(),
             None => return start,
         }
+    };
+    // A project may have sources beside its folder (`../Shared`): then the root of both is
+    // the folder above them, or a use on the one side is not seen from the other.
+    let mut widest = nearest.clone();
+    for project in projects_below(&stop) {
+        let outside = outside(&project, &stop);
+        let covers = nearest.as_ref() == Some(&project)
+            || outside.iter().any(|source| file.starts_with(source));
+        if outside.is_empty() || !covers {
+            continue;
+        }
+        let above = project
+            .ancestors()
+            .find(|dir| outside.iter().all(|source| source.starts_with(dir)));
+        if let Some(above) = above
+            && above.starts_with(&stop)
+            && widest.as_ref().is_none_or(|w| w.starts_with(above))
+        {
+            widest = Some(above.to_path_buf());
+        }
     }
+    widest.unwrap_or(stop)
 }
 
 fn xcode_project(dir: &Path) -> bool {
@@ -115,9 +139,10 @@ fn xcode_project(dir: &Path) -> bool {
         })
 }
 
-/// Every `.swift` file under `dir`, in a stable order.
-pub fn scan(dir: &Path) -> Vec<PathBuf> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Every `.swift` file under `dir`, in a stable order; projects below it are left out but
+/// for those in `with`.
+pub fn scan(dir: &Path, with: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, with: &[PathBuf], out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -130,29 +155,30 @@ pub fn scan(dir: &Path) -> Vec<PathBuf> {
                 if path.extension().is_some_and(|e| e == "swift") {
                     out.push(path);
                 }
-            } else if kind.is_dir() && !skipped(&path, entry.file_name().to_string_lossy().as_ref())
+            } else if kind.is_dir()
+                && !skipped(&path, entry.file_name().to_string_lossy().as_ref(), with)
             {
-                walk(&path, out);
+                walk(&path, with, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(dir, &mut out);
+    walk(dir, with, &mut out);
     out.sort();
     out
 }
 
-fn skipped(path: &Path, name: &str) -> bool {
+fn skipped(path: &Path, name: &str, with: &[PathBuf]) -> bool {
     name.starts_with('.')
         || SKIP.contains(&name)
         || path
             .extension()
             .is_some_and(|e| e == "xcodeproj" || e == "xcworkspace")
         || READ_BY_SERVER.iter().any(|m| path.join(m).is_file())
-        || xcode_project(path)
+        || xcode_project(path) && !with.iter().any(|dir| dir == path)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sdk {
     /// An app: the simulator SDK has UIKit and the testing libraries.
     Simulator,
@@ -315,7 +341,8 @@ pub fn project_yml(text: &str) -> Project {
                 project.targets.push(Target {
                     name: name.to_owned(),
                     kind: value(body, "type").unwrap_or("").to_owned(),
-                    sources: items(body, "sources", "path"),
+                    dir: String::new(),
+                    sources: sources(body),
                     needs: items(body, "dependencies", "target"),
                 });
             }
@@ -380,6 +407,75 @@ fn items(lines: &[(usize, &str)], key: &str, field: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The `sources` of a target: plain paths, and maps with a `path` and what of it is left out.
+fn sources(target: &[(usize, &str)]) -> Vec<Source> {
+    let Some(&(indent, _)) = target.first() else {
+        return Vec::new();
+    };
+    let at = target.iter().position(|(n, text)| {
+        *n == indent
+            && text
+                .strip_prefix("sources:")
+                .is_some_and(|rest| plain(rest).is_none())
+    });
+    let Some(at) = at else {
+        return items(target, "sources", "path")
+            .iter()
+            .map(|path| path.as_str().into())
+            .collect();
+    };
+    let dashed = |text: &str| text == "-" || text.starts_with("- ");
+    let list: Vec<(usize, &str)> = target[at + 1..]
+        .iter()
+        .take_while(|(n, text)| *n > indent || *n == indent && dashed(text))
+        .copied()
+        .collect();
+    let Some(&(dash, first)) = list.first() else {
+        return Vec::new();
+    };
+    // Each entry on its own, its first line as deep as the ones below it.
+    let mut entries: Vec<Vec<(usize, &str)>> = Vec::new();
+    for (n, text) in list {
+        if n == dash && dashed(text) {
+            let entry = text[1..].trim_start();
+            entries.push(vec![(n + text.len() - entry.len(), entry)]);
+        } else if n == dash && entries.is_empty() || !dashed(first) {
+            // One map instead of a list.
+            match entries.first_mut() {
+                Some(entry) => entry.push((n, text)),
+                None => entries.push(vec![(n, text)]),
+            }
+        } else if let Some(entry) = entries.last_mut() {
+            entry.push((n, text));
+        }
+    }
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (deep, first) = *entry.first()?;
+            let is_map = first.split_once(':').is_some_and(|(k, v)| {
+                (v.is_empty() || v.starts_with(' ')) && !k.starts_with(['"', '\''])
+            });
+            if !is_map {
+                return plain(first).map(Source::from);
+            }
+            let field = |key: &str| {
+                entry.iter().find_map(|(n, text)| {
+                    let rest = text.strip_prefix(key)?.strip_prefix(':')?;
+                    (*n == deep).then_some(rest)
+                })
+            };
+            Some(Source {
+                path: plain(field("path")?)?.to_owned(),
+                includes: items(entry, "includes", ""),
+                excludes: items(entry, "excludes", ""),
+                without: Vec::new(),
+                idle: field("buildPhase").is_some_and(|phase| plain(phase) != Some("sources")),
+            })
+        })
+        .collect()
 }
 
 pub fn pbxproj(text: &str) -> Project {
@@ -549,6 +645,11 @@ pub fn arguments(settings: &Settings, sdk_path: &str, platform: &str, store: &Pa
         format!("{platform}/Developer/Library/Frameworks"),
         "-I".to_owned(),
         format!("{platform}/Developer/usr/lib"),
+        "-I".to_owned(),
+        store
+            .with_file_name("modules")
+            .to_string_lossy()
+            .into_owned(),
         "-index-store-path".to_owned(),
         store.to_string_lossy().into_owned(),
     ]);
@@ -659,28 +760,138 @@ fn read(root: &Path, file: &Path) -> Option<String> {
     crate::tools::project_text(root, file).ok()
 }
 
-fn project(root: &Path) -> Project {
-    match read(root, &root.join("project.yml")) {
-        Some(text) => project_yml(&text),
-        None => std::fs::read_dir(root)
-            .map(|entries| {
-                let mut projects: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|e| e == "xcodeproj"))
-                    .collect();
-                projects.sort();
-                projects
-                    .iter()
-                    .find_map(|p| read(root, &p.join("project.pbxproj")))
-                    .map_or_else(Project::default, |text| pbxproj(&text))
-            })
-            .unwrap_or_default(),
+/// The project file of a folder: `project.yml`, else that of the first `*.xcodeproj`.
+fn project_file(root: &Path) -> Option<PathBuf> {
+    let yml = root.join("project.yml");
+    if yml.is_file() {
+        return Some(yml);
     }
+    let mut projects: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "xcodeproj"))
+        .map(|p| p.join("project.pbxproj"))
+        .filter(|p| p.is_file())
+        .collect();
+    projects.sort();
+    projects.into_iter().next()
+}
+type Stat = Option<(SystemTime, u64)>;
+fn stat(file: &Path) -> Stat {
+    let meta = std::fs::metadata(file).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+/// What the project file of a folder says. It is asked for with every call, and the file of
+/// a large project has megabytes: it is read again only when it changed.
+fn project(root: &Path) -> Arc<Project> {
+    type Known = HashMap<PathBuf, (Stat, Arc<Project>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let Some(file) = project_file(root) else {
+        return Arc::default();
+    };
+    let now = stat(&file);
+    if let Some((then, project)) = lock(&KNOWN).as_ref().and_then(|k| k.get(&file))
+        && *then == now
+    {
+        return project.clone();
+    }
+    let project = Arc::new(match read(root, &file) {
+        Some(text) if file.ends_with("project.yml") => project_yml(&text),
+        Some(text) => pbxproj(&text),
+        None => Project::default(),
+    });
+    let mut known = lock(&KNOWN);
+    let known = known.get_or_insert_default();
+    if known.len() >= 64 {
+        known.clear();
+    }
+    known.insert(file, (now, project.clone()));
+    project
 }
 
-fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
-    let project = project(root);
+/// The folders below `top`, itself included, with an Xcode or XcodeGen project. Every folder
+/// is walked, so the answer is kept for 20 times as long as that took.
+fn projects_below(top: &Path) -> Vec<PathBuf> {
+    type Known = HashMap<PathBuf, (Instant, Duration, Vec<PathBuf>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    if let Some((at, took, found)) = lock(&KNOWN).as_ref().and_then(|k| k.get(top))
+        && at.elapsed() < *took * 20
+    {
+        return found.clone();
+    }
+    let start = Instant::now();
+    let mut found = Vec::new();
+    let mut folders = vec![top.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        if xcode_project(&dir) {
+            found.push(dir.clone());
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.file_type().is_ok_and(|k| k.is_dir())
+                && !name.starts_with('.')
+                && !SKIP.contains(&name.as_ref())
+                && !name.ends_with(".xcodeproj")
+                && !name.ends_with(".xcworkspace")
+            {
+                folders.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    lock(&KNOWN).get_or_insert_default().insert(
+        top.to_path_buf(),
+        (Instant::now(), start.elapsed(), found.clone()),
+    );
+    found
+}
+/// The sources a project in `dir` has outside of it (`../Shared`), below `top`, which is a
+/// folder above it; not those of a package or another project the server reads itself.
+fn outside(dir: &Path, top: &Path) -> Vec<PathBuf> {
+    let read_by_server = |path: &Path| {
+        path.ancestors()
+            .take_while(|p| p.starts_with(top))
+            .any(|p| READ_BY_SERVER.iter().any(|m| p.join(m).is_file()))
+    };
+    let project = project(dir);
+    let sources = project.targets.iter().flat_map(|t| &t.sources);
+    let found: BTreeSet<PathBuf> = sources
+        .filter(|s| s.path.contains("..") && !s.idle)
+        .map(|s| crate::xcode::below(dir, &s.path))
+        .filter(|p| p.starts_with(top) && !p.starts_with(dir))
+        .filter(|p| p.exists() && !read_by_server(p))
+        .collect();
+    found.into_iter().collect()
+}
+/// The projects that make up the root `root`: its own, and those below it that have sources
+/// outside of their folders.
+fn projects(root: &Path) -> Vec<PathBuf> {
+    projects_below(root)
+        .into_iter()
+        .filter(|dir| dir == root || !outside(dir, root).is_empty())
+        .collect()
+}
+/// The targets of all projects of `root`.
+fn targets(root: &Path, projects: &[PathBuf]) -> Vec<Target> {
+    let mut out = Vec::new();
+    for dir in projects {
+        let name = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy();
+        for target in &project(dir).targets {
+            out.push(Target {
+                dir: name.clone().into_owned(),
+                ..target.clone()
+            });
+        }
+    }
+    out
+}
+
+fn settings(root: &Path, projects: &[PathBuf], files: &[PathBuf]) -> Result<Settings, String> {
+    let project = projects
+        .first()
+        .map_or_else(|| project(root), |dir| project(dir));
     let sdk = if files
         .iter()
         .any(|f| read(root, f).is_some_and(|t| imports_uikit(&t)))
@@ -689,22 +900,23 @@ fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
     } else {
         Sdk::Macosx
     };
-    let version = xcrun_version(sdk)?;
-    // The target of the platform the sources need, else the first one named.
+    // The target of the platform the sources need, else the first one named; none is that
+    // of the SDK (`Index::resolve`).
     let deployment = project
         .deployments
         .iter()
         .find(|(platform, _)| *platform == sdk.platform())
         .or(project.deployments.first())
-        .map_or(version.clone(), |(_, version)| version.clone());
-    let module = project.app_target.or(project.name).unwrap_or_else(|| {
+        .map_or(String::new(), |(_, version)| version.clone());
+    let named = project.app_target.clone().or(project.name.clone());
+    let module = named.unwrap_or_else(|| {
         root.file_name()
             .map_or("Main".to_owned(), |n| n.to_string_lossy().into_owned())
     });
     Ok(Settings {
         sdk,
         deployment,
-        swift_version: project.swift_version.and_then(|v| swift_version(&v)),
+        swift_version: project.swift_version.as_deref().and_then(swift_version),
         module: module_name(&module),
     })
 }
@@ -950,6 +1162,10 @@ pub struct Index {
     swiftc: Mutex<PathBuf>,
     /// The compiler arguments every file shares (`swiftc` included, as the database names them).
     args: Mutex<Vec<String>>,
+    /// What `args` were made of: the files and the project files then.
+    made_of: Mutex<u64>,
+    /// What xcrun said of an SDK: its version, its path, that of its platform.
+    sdks: Mutex<HashMap<Sdk, (String, PathBuf, PathBuf)>>,
     jobs: usize,
     stamps: Mutex<Stamps>,
     /// Why the index could not be built; `None` when it exists.
@@ -1084,6 +1300,8 @@ impl Index {
             dir,
             swiftc: Mutex::new(PathBuf::new()),
             args: Mutex::new(Vec::new()),
+            made_of: Mutex::new(0),
+            sdks: Mutex::new(HashMap::new()),
             jobs: (cores / 2).max(1),
             stamps: Mutex::new(stamps),
             outcome: Mutex::new(None),
@@ -1139,9 +1357,14 @@ impl Index {
     pub fn settle_needed(&self) -> bool {
         self.fresh.swap(false, AtomicOrdering::SeqCst)
     }
-    /// Ends the swiftc that may be running; the index is not used after this.
+    /// Ends the swiftc that may be running; the index is not used after this. The update
+    /// kills it on its own thread, which must get to it before the process ends.
     pub fn stop(&self) {
         self.cancel.store(true, AtomicOrdering::SeqCst);
+        let runs = lock(&self.runs);
+        let _ = self
+            .ran
+            .wait_timeout_while(runs, Duration::from_secs(3), |runs| runs.running);
     }
 
     /// Brings the index in line with the folder; says whether the database changed since the
@@ -1194,6 +1417,7 @@ impl Index {
     /// diagnostics of a file, which the server makes from the sources. Says whether it changed.
     pub fn refresh_database(&self) -> Result<bool, String> {
         if !lock(&self.args).is_empty() {
+            self.resolve()?;
             self.look()?;
         }
         Ok(self.database_changed())
@@ -1202,14 +1426,14 @@ impl Index {
     /// The Swift files there are now, and how they are compiled; the database says so after.
     fn look(&self) -> Result<(Vec<PathBuf>, Layout), String> {
         let _writing = lock(&self.writing);
-        let files = scan(&self.root);
+        let files = scan(&self.root, &projects(&self.root));
         let layout = self.plan(&files)?;
         self.write_database(&layout)?;
         Ok((files, layout))
     }
 
     fn plan(&self, files: &[PathBuf]) -> Result<Layout, String> {
-        let targets = project(&self.root).targets;
+        let targets = targets(&self.root, &projects(&self.root));
         let module = {
             let args = lock(&self.args);
             let at = args.iter().position(|a| a == "-module-name");
@@ -1249,6 +1473,8 @@ impl Index {
     }
 
     fn bring_up(&self) -> Result<(), String> {
+        // The units are of these settings: with others by the end, the next call builds again.
+        let settings = self.settings_text();
         let (files, mut layout) = self.look()?;
         let before = lock(&self.stamps).clone();
         // Before any build: what is written during one is seen as a change by the next call.
@@ -1256,7 +1482,7 @@ impl Index {
         let mut all = !self.indexed();
         if all {
             // Of another toolchain, other settings, or an earlier tocapu.
-            for old in ["store", "b", "o"] {
+            for old in ["store", "b", "o", "modules"] {
                 let _ = std::fs::remove_dir_all(self.dir.join(old));
             }
             lock(&self.split).clear();
@@ -1280,6 +1506,7 @@ impl Index {
                 seen(&now) != Some(0) && seen(&now) == seen(&before)
             });
         all |= gone || !same;
+        self.name_modules(&layout.names);
         if inside {
             self.index_files(&layout, &changed)?;
         } else {
@@ -1308,30 +1535,85 @@ impl Index {
             std::fs::write(self.dir.join(name), text)
                 .map_err(|e| format!("{}: {e}", self.dir.display()))
         };
-        write("settings.json", self.settings_text())?;
+        write("settings.json", settings)?;
         write("layout.json", layout_text(&layout))?;
         write("stamps.json", stamps_text(&now))?;
         *lock(&self.stamps) = now;
         Ok(())
     }
 
+    /// The compiler arguments, made again when a file or a project file changed: a new
+    /// `import UIKit` makes it an iOS app.
     fn resolve(&self) -> Result<(), String> {
-        if !lock(&self.args).is_empty() {
+        let projects = projects(&self.root);
+        let files = scan(&self.root, &projects);
+        let mut text = String::new();
+        for file in projects
+            .iter()
+            .filter_map(|dir| project_file(dir))
+            .chain(files.iter().cloned())
+        {
+            text.push_str(&format!("{} {:?}\n", file.display(), stat(&file)));
+        }
+        let made_of = hash_bytes(text.as_bytes());
+        if !lock(&self.args).is_empty() && *lock(&self.made_of) == made_of {
             return Ok(());
         }
-        let swiftc = swiftc_path()?;
-        let files = scan(&self.root);
-        let settings = settings(&self.root, &files)?;
-        let sdk_path = xcrun_dir(settings.sdk, "--show-sdk-path")?;
-        let platform = xcrun_dir(settings.sdk, "--show-sdk-platform-path")?;
-        *lock(&self.swiftc) = swiftc;
+        if lock(&self.swiftc).as_os_str().is_empty() {
+            let swiftc = swiftc_path()?;
+            *lock(&self.swiftc) = swiftc;
+        }
+        let mut settings = settings(&self.root, &projects, &files)?;
+        let known = lock(&self.sdks).get(&settings.sdk).cloned();
+        let (version, sdk_path, platform) = match known {
+            Some(known) => known,
+            None => {
+                let sdk = settings.sdk;
+                let found = (
+                    xcrun_version(sdk)?,
+                    xcrun_dir(sdk, "--show-sdk-path")?,
+                    xcrun_dir(sdk, "--show-sdk-platform-path")?,
+                );
+                lock(&self.sdks).insert(sdk, found.clone());
+                found
+            }
+        };
+        if settings.deployment.is_empty() {
+            settings.deployment = version;
+        }
         *lock(&self.args) = arguments(
             &settings,
             &sdk_path.to_string_lossy(),
             &platform.to_string_lossy(),
             &self.dir.join("store"),
         );
+        *lock(&self.made_of) = made_of;
         Ok(())
+    }
+
+    /// A target that is part of another module here is still imported by its own name: an
+    /// empty module of that name answers the import, and its code is found in the module it
+    /// is in. One that cannot be made is an error in the files that import it, as before.
+    fn name_modules(&self, names: &BTreeSet<String>) {
+        let dir = self.dir.join("modules");
+        for name in names {
+            let file = dir.join(format!("{name}.swiftmodule"));
+            if file.is_file() || std::fs::create_dir_all(&dir).is_err() {
+                continue;
+            }
+            let empty = dir.join("empty.swift");
+            if std::fs::write(&empty, "").is_err() {
+                continue;
+            }
+            let args = in_module(&lock(&self.args)[1..], name);
+            let mut cmd = Command::new(lock(&self.swiftc).clone());
+            cmd.current_dir(&dir)
+                .args(args)
+                .args(["-emit-module", "-emit-module-path"])
+                .arg(&file)
+                .arg(&empty);
+            let _ = run(cmd, &self.cancel, Instant::now() + Duration::from_secs(60));
+        }
     }
 
     fn command(&self, group: &Group) -> Command {
@@ -1341,8 +1623,8 @@ impl Index {
     }
 
     fn settings_text(&self) -> String {
-        // The version of what tocapu keeps in the folder.
-        let version = s("2");
+        // The version of what tocapu keeps in the folder, and the compiler that made it.
+        let version = s(&format!("3 {:?}", stat(&lock(&self.swiftc))));
         let args = lock(&self.args)
             .iter()
             .cloned()
@@ -1600,7 +1882,9 @@ fn layout_text(layout: &Layout) -> String {
         let files = g.files.iter().map(|f| s(&f.to_string_lossy())).collect();
         array(vec![s(&g.name), s(&g.module), array(files)])
     };
-    json::to_string(&array(layout.builds.iter().map(group).collect()))
+    let names = layout.names.iter().map(|n| s(n)).collect();
+    let groups = layout.builds.iter().map(group);
+    json::to_string(&array(groups.chain([array(names)]).collect()))
 }
 
 /// The files as swiftc takes them: on the command line, one argument each; or in a response
@@ -1947,7 +2231,7 @@ mod tests {
         ] {
             t.write(path, "");
         }
-        let found = scan(&t.0.join("r"));
+        let found = scan(&t.0.join("r"), &[]);
         // Paths, not strings: the separator is the platform's.
         assert_eq!(
             found,
@@ -2052,18 +2336,21 @@ mod tests {
         let target = |name: &str, kind: &str, sources: &[&str], needs: &[&str]| Target {
             name: name.to_owned(),
             kind: kind.to_owned(),
-            sources: sources.iter().map(|s| s.to_string()).collect(),
+            dir: String::new(),
+            sources: sources.iter().map(|s| (*s).into()).collect(),
             needs: needs.iter().map(|s| s.to_string()).collect(),
         };
+        let mut app = target(
+            "App",
+            "application",
+            &["App", "My Code", "Late", "C: x"],
+            &["Core"],
+        );
+        app.sources[1].excludes = vec!["Nor This".to_owned()];
         assert_eq!(
             project.targets,
             [
-                target(
-                    "App",
-                    "application",
-                    &["App", "My Code", "Late", "C: x"],
-                    &["Core"]
-                ),
+                app,
                 target("Core", "framework", &["Core", "Core 2"], &[]),
                 target("One", "", &["../One"], &[]),
                 target("None", "", &[], &[]),
@@ -2286,13 +2573,15 @@ mod tests {
         assert_eq!(args[6], format!("{}-apple-ios18.0-simulator", arch()));
         assert!(args.windows(2).any(|w| w == ["-swift-version", "6"]));
         assert_eq!(
-            args[args.len() - 7..],
+            args[args.len() - 9..],
             [
                 "-enable-testing",
                 "-F",
                 "/PLAT/Developer/Library/Frameworks",
                 "-I",
                 "/PLAT/Developer/usr/lib",
+                "-I",
+                "/X/modules",
                 "-index-store-path",
                 "/X/store",
             ]
@@ -2383,5 +2672,116 @@ mod tests {
             "error: input file '/a/b.swift' was modified during the build"
         ));
         assert!(!modified("/a/b.swift:1:1: error: no such module 'A'"));
+    }
+
+    #[test]
+    fn what_a_project_yml_leaves_out() {
+        let project = project_yml(
+            "targets:\n\
+             \x20 App:\n\
+             \x20   type: application\n\
+             \x20   sources:\n\
+             \x20     - path: App\n\
+             \x20       excludes:\n\
+             \x20         - \"**/*.md\"\n\
+             \x20         - Old\n\
+             \x20       includes: [\"*.swift\"]\n\
+             \x20     - Plain # why\n\
+             \x20     - excludes: [x]\n\
+             \x20       path: 'Later'\n\
+             \x20     - path: Docs\n\
+             \x20       buildPhase: none\n\
+             \x20     - path: Copied\n\
+             \x20       buildPhase:\n\
+             \x20         copyFiles:\n\
+             \x20           destination: resources\n\
+             \x20 Tool:\n\
+             \x20   type: tool\n\
+             \x20   sources:\n\
+             \x20   - path: Tool\n\
+             \x20     excludes:\n\
+             \x20     - a.swift\n\
+             \x20   - Shared\n\
+             \x20 One:\n\
+             \x20   sources:\n\
+             \x20     path: One\n\
+             \x20     excludes:\n\
+             \x20       - b.swift\n",
+        );
+        let source = |path: &str, includes: &[&str], excludes: &[&str], idle: bool| Source {
+            path: path.to_owned(),
+            includes: includes.iter().map(|s| s.to_string()).collect(),
+            excludes: excludes.iter().map(|s| s.to_string()).collect(),
+            without: Vec::new(),
+            idle,
+        };
+        assert_eq!(
+            project.targets[0].sources,
+            [
+                source("App", &["*.swift"], &["**/*.md", "Old"], false),
+                source("Plain", &[], &[], false),
+                source("Later", &[], &["x"], false),
+                source("Docs", &[], &[], true),
+                source("Copied", &[], &[], true),
+            ]
+        );
+        assert_eq!(
+            project.targets[1].sources,
+            [
+                source("Tool", &[], &["a.swift"], false),
+                source("Shared", &[], &[], false),
+            ]
+        );
+        assert_eq!(
+            project.targets[2].sources,
+            [source("One", &[], &["b.swift"], false)]
+        );
+    }
+
+    #[test]
+    fn a_source_beside_the_project_widens_the_root() {
+        let t = Temp::new();
+        let app = |sources: &str| format!("targets:\n  App:\n    sources: [{sources}]\n");
+        t.write(
+            "r/apps/ios/project.yml",
+            &app("Sources, ../Shared, ../../../out"),
+        );
+        t.write("r/apps/mac/project.yml", &app("Sources"));
+        t.write("r/pkg/Example/project.yml", &app("App, ../Sources"));
+        t.write("r/pkg/Package.swift", "");
+        for file in [
+            "out/o.swift",
+            "r/apps/Shared/s.swift",
+            "r/apps/ios/Sources/a.swift",
+            "r/apps/mac/Sources/m.swift",
+            "r/apps/loose.swift",
+            "r/pkg/Sources/p.swift",
+            "r/pkg/Example/App/e.swift",
+        ] {
+            t.write(file, "");
+        }
+        let top = t.0.join("r");
+        for (file, folder) in [
+            ("apps/ios/Sources/a.swift", "apps"),
+            ("apps/Shared/s.swift", "apps"),
+            ("apps/mac/Sources/m.swift", "apps/mac"),
+            ("apps/loose.swift", ""),
+            ("pkg/Sources/p.swift", "pkg"),
+            ("pkg/Example/App/e.swift", "pkg/Example"),
+        ] {
+            assert_eq!(root(&top.join(file), &top), top.join(folder), "{file}");
+        }
+        let apps = top.join("apps");
+        let projects = projects(&apps);
+        assert_eq!(projects, [apps.join("ios")]);
+        assert_eq!(targets(&apps, &projects)[0].dir, "ios");
+        let files: Vec<PathBuf> = ["Shared/s.swift", "ios/Sources/a.swift", "loose.swift"]
+            .iter()
+            .map(|f| apps.join(f))
+            .collect();
+        assert_eq!(scan(&apps, &projects), files);
+        // Opened in the project itself, the session does not reach the folder beside.
+        let ios = apps.join("ios");
+        assert_eq!(root(&ios.join("Sources/a.swift"), &ios), ios);
     }
 }

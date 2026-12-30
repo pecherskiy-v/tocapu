@@ -15,11 +15,99 @@ pub struct Target {
     pub name: String,
     /// `application`, `bundle.unit-test`, `framework`, …
     pub kind: String,
+    /// The project's folder, relative to the root; empty for the root itself.
+    pub dir: String,
     /// Folders and files, relative to the project's folder.
-    pub sources: Vec<String>,
+    pub sources: Vec<Source>,
     /// The names of the targets it depends on.
     pub needs: Vec<String>,
 }
+
+/// A folder or file of a target, and what of the folder the target leaves out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Source {
+    pub path: String,
+    /// XcodeGen's patterns, below the folder: only what `includes` names (all without one),
+    /// and nothing that `excludes` names.
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+    /// Files and folders by their paths below the folder (the exception sets of Xcode 16).
+    pub without: Vec<String>,
+    /// Named, but not compiled (`buildPhase: none`, `resources`).
+    pub idle: bool,
+}
+impl From<&str> for Source {
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+impl Source {
+    /// Whether the target compiles `file`, a path below this source ("" for itself).
+    fn takes(&self, file: &str) -> bool {
+        let named = |patterns: &[String]| {
+            let ends = file.match_indices('/').map(|(i, _)| i);
+            // A pattern that names a folder names what is in it.
+            ends.chain([file.len()])
+                .any(|end| patterns.iter().any(|p| matches(p, &file[..end])))
+        };
+        !self.idle
+            && (file.is_empty()
+                || !self.without.iter().any(|w| {
+                    file.strip_prefix(w.trim_end_matches('/'))
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                }) && (self.includes.is_empty() || named(&self.includes))
+                    && !named(&self.excludes))
+    }
+}
+
+/// Whether a glob names a path: `*` and `?` within a part, `**` for any parts or none.
+fn matches(pattern: &str, path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    // `at[i]`: the pattern so far takes the first `i` parts.
+    let mut at = vec![false; parts.len() + 1];
+    at[0] = true;
+    for piece in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if piece == "**" {
+            for i in 1..at.len() {
+                at[i] |= at[i - 1];
+            }
+        } else {
+            for i in (1..at.len()).rev() {
+                at[i] = at[i - 1] && part_matches(piece.as_bytes(), parts[i - 1].as_bytes());
+            }
+            at[0] = false;
+        }
+    }
+    at[parts.len()]
+}
+fn part_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    // The last `*`, and how much of the text it takes.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if pattern.get(p) == Some(&b'*') {
+            star = Some((p, t));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|c| *c == b'?' || *c == text[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some((at, taken)) = star {
+            star = Some((at, taken + 1));
+            p = at + 1;
+            t = taken + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == b'*')
+}
+/// What the sources of all targets of a project file may add up to, in bytes. The phases
+/// and files it names again and again would otherwise be multiplied: 24 KB to 2.3 GB.
+const SOURCES_LIMIT: usize = 32 << 20;
+const TARGETS_LIMIT: usize = 1000;
 
 /// The objects of a `project.pbxproj` by their id.
 pub struct Objects(HashMap<String, Value>);
@@ -41,7 +129,11 @@ impl Objects {
     fn isa(&self, id: &str, isa: &str) -> Option<&Value> {
         self.0.get(id).filter(|o| o.str_at("isa") == Some(isa))
     }
+    /// The targets; none when the file names more than a project can have.
     pub fn targets(&self) -> Vec<Target> {
+        self.all_targets().unwrap_or_default()
+    }
+    fn all_targets(&self) -> Option<Vec<Target>> {
         let mut parents: HashMap<&str, &str> = HashMap::new();
         for (id, object) in &self.0 {
             for child in self.list(object, "children") {
@@ -52,13 +144,14 @@ impl Objects {
         let path = |id: &str| -> Option<String> {
             let mut parts = Vec::new();
             let mut at = Some(id);
-            // A group that holds itself would not end.
-            for _ in 0..64 {
-                let Some(id) = at else {
-                    break;
-                };
+            while let Some(id) = at {
+                // A group that holds itself would not end.
+                if parts.len() > 64 {
+                    return None;
+                }
                 let object = self.0.get(id)?;
-                parts.extend(object.str_at("path"));
+                // Without a path (a group that only sorts) it still counts as a step.
+                parts.push(object.str_at("path").unwrap_or(""));
                 match object.str_at("sourceTree") {
                     Some("<group>") => at = at.and_then(|id| parents.get(id).copied()),
                     Some("SOURCE_ROOT") => break,
@@ -66,8 +159,10 @@ impl Objects {
                 }
             }
             parts.reverse();
+            parts.retain(|p| !p.is_empty());
             // Nothing named is not the whole project.
-            (!parts.is_empty()).then(|| parts.join("/"))
+            let length: usize = parts.iter().map(|p| p.len() + 1).sum();
+            (!parts.is_empty() && length <= 4096).then(|| parts.join("/"))
         };
         let mut natives: Vec<(&String, &Value)> = self
             .0
@@ -75,44 +170,108 @@ impl Objects {
             .filter(|(_, o)| o.str_at("isa") == Some("PBXNativeTarget"))
             .collect();
         natives.sort_by_key(|(id, _)| *id);
+        if natives.len() > TARGETS_LIMIT {
+            return None;
+        }
+        // Xcode 16: what a target leaves out of a folder it has, or takes of one it has not.
+        let mut exceptions: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+        for (id, folder) in &self.0 {
+            for set in self.list(folder, "exceptions") {
+                let set = self.isa(set, "PBXFileSystemSynchronizedBuildFileExceptionSet");
+                if let Some(set) = set
+                    && let Some(target) = set.str_at("target")
+                {
+                    exceptions.push((id, target, self.list(set, "membershipExceptions")));
+                }
+            }
+        }
+        exceptions.sort();
+        exceptions.dedup();
+        let mut left = SOURCES_LIMIT;
+        let mut spend = |bytes: usize| {
+            left = left.checked_sub(bytes + 1)?;
+            Some(())
+        };
         let name = |target: &Value| {
             let name = target.str_at("name").or(target.str_at("productName"));
             name.unwrap_or("").to_owned()
         };
-        natives
-            .iter()
-            .map(|(_, target)| {
-                let mut sources = Vec::new();
-                for phase in self.list(target, "buildPhases") {
-                    if let Some(phase) = self.isa(phase, "PBXSourcesBuildPhase") {
-                        for file in self.list(phase, "files") {
-                            let file = self.0.get(file).and_then(|f| f.str_at("fileRef"));
-                            sources.extend(file.and_then(path));
-                        }
+        /// A list with each of its entries once, in its order.
+        fn once<'a>(list: Vec<&'a str>, seen: &mut BTreeSet<&'a str>) -> Vec<&'a str> {
+            list.into_iter().filter(|id| seen.insert(id)).collect()
+        }
+        let mut targets = Vec::new();
+        for (id, target) in natives {
+            let mut sources: Vec<Source> = Vec::new();
+            let (mut phases, mut files) = (BTreeSet::new(), BTreeSet::new());
+            for phase in once(self.list(target, "buildPhases"), &mut phases) {
+                let Some(phase) = self.isa(phase, "PBXSourcesBuildPhase") else {
+                    continue;
+                };
+                for file in self.list(phase, "files") {
+                    spend(0)?;
+                    let file = self.0.get(file).and_then(|f| f.str_at("fileRef"));
+                    if let Some(file) = file.filter(|f| files.insert(*f)).and_then(path) {
+                        spend(file.len())?;
+                        sources.push(file.as_str().into());
                     }
                 }
-                // Xcode 16: a folder whose files all belong to the target.
-                for folder in self.list(target, "fileSystemSynchronizedGroups") {
-                    sources.extend(path(folder));
+            }
+            // Xcode 16: a folder whose files belong to the target.
+            let mut folders = BTreeSet::new();
+            let list = self.list(target, "fileSystemSynchronizedGroups");
+            for folder in once(list, &mut folders) {
+                let Some(path) = path(folder) else {
+                    continue;
+                };
+                let mut source = Source::from(path.as_str());
+                for (_, _, files) in exceptions
+                    .iter()
+                    .filter(|(f, t, _)| *f == folder && *t == id.as_str())
+                {
+                    for file in files {
+                        spend(file.len())?;
+                        source.without.push((*file).to_owned());
+                    }
                 }
-                let needs = self
-                    .list(target, "dependencies")
-                    .into_iter()
-                    .filter_map(|id| self.0.get(self.0.get(id)?.str_at("target")?))
-                    .map(name)
-                    .collect();
-                let kind = target.str_at("productType").unwrap_or("");
-                Target {
-                    name: name(target),
-                    kind: kind
-                        .strip_prefix("com.apple.product-type.")
-                        .unwrap_or(kind)
-                        .to_owned(),
-                    sources,
-                    needs,
+                spend(path.len())?;
+                sources.push(source);
+            }
+            for (folder, _, files) in exceptions
+                .iter()
+                .filter(|(f, t, _)| *t == id.as_str() && !folders.contains(f))
+            {
+                let Some(folder) = path(folder) else {
+                    continue;
+                };
+                for file in files {
+                    spend(folder.len() + file.len())?;
+                    sources.push(format!("{folder}/{file}").as_str().into());
                 }
-            })
-            .collect()
+            }
+            let mut needs = Vec::new();
+            let mut seen = BTreeSet::new();
+            for id in once(self.list(target, "dependencies"), &mut seen) {
+                let needed = self.0.get(id).and_then(|d| d.str_at("target"));
+                if let Some(needed) = needed.and_then(|id| self.0.get(id)) {
+                    let name = name(needed);
+                    spend(name.len())?;
+                    needs.push(name);
+                }
+            }
+            let kind = target.str_at("productType").unwrap_or("");
+            targets.push(Target {
+                name: name(target),
+                kind: kind
+                    .strip_prefix("com.apple.product-type.")
+                    .unwrap_or(kind)
+                    .to_owned(),
+                dir: String::new(),
+                sources,
+                needs,
+            });
+        }
+        Some(targets)
     }
 }
 
@@ -218,6 +377,9 @@ pub struct Layout {
     pub views: Vec<Group>,
     /// The modules of several targets, which can be built target by target as well.
     pub joined: BTreeSet<String>,
+    /// Targets that others import by a name which is part of another module here: an
+    /// `import` of it needs a module of that name, if an empty one.
+    pub names: BTreeSet<String>,
 }
 /// More versions of one file name than this in one module are not told apart.
 const VARIANTS: usize = 16;
@@ -226,7 +388,9 @@ const VARIANTS: usize = 16;
 /// other's code, are one module: a declaration then has one USR, whoever uses it. Such a
 /// module is built at once, unless its targets have files of one name (swiftc refuses two)
 /// or it is in `split` (they declare one name twice): then target by target. A file no
-/// target names is compiled with the app.
+/// target names is compiled with the app of its project, or on its own outside of all. One
+/// that is named only to be left out is no part of any target: such files are a module of
+/// their own.
 pub fn layout(
     root: &Path,
     files: &[PathBuf],
@@ -234,22 +398,41 @@ pub fn layout(
     module: &str,
     split: &BTreeSet<String>,
 ) -> Result<Layout, String> {
-    let mut own: Vec<BTreeSet<usize>> = targets
-        .iter()
-        .map(|target| {
-            let sources: Vec<PathBuf> = target.sources.iter().map(|s| below(root, s)).collect();
-            let named = |f: &PathBuf| sources.iter().any(|s| f.starts_with(s));
-            (0..files.len()).filter(|&i| named(&files[i])).collect()
-        })
-        .collect();
-    let app = targets.iter().position(|t| t.kind == "application");
+    let mut left_out = BTreeSet::new();
+    let mut own: Vec<BTreeSet<usize>> = Vec::new();
+    for target in targets {
+        let dir = below(root, &target.dir);
+        let mut sources: HashMap<PathBuf, Vec<&Source>> = HashMap::new();
+        for source in &target.sources {
+            let path = below(&dir, &source.path);
+            sources.entry(path).or_default().push(source);
+        }
+        let mut files_of = BTreeSet::new();
+        for (i, file) in files.iter().enumerate() {
+            for above in file.ancestors() {
+                for source in sources.get(above).into_iter().flatten() {
+                    let rest = file.strip_prefix(above).unwrap_or(Path::new(""));
+                    if source.takes(&rest.to_string_lossy().replace('\\', "/")) {
+                        files_of.insert(i);
+                    } else {
+                        left_out.insert(i);
+                    }
+                }
+            }
+        }
+        own.push(files_of);
+    }
+    let is_app = |i: &usize| targets.get(*i).is_some_and(|t| t.kind == "application");
     let mut needs: Vec<Vec<usize>> = targets
         .iter()
         .map(|t| {
             let kind = |i: usize| targets[i].kind.as_str();
             t.needs
                 .iter()
-                .filter_map(|n| targets.iter().position(|t| t.name == *n))
+                .filter_map(|n| {
+                    let same = |other: &Target| other.name == *n && other.dir == t.dir;
+                    targets.iter().position(same)
+                })
                 .filter(|&i| {
                     // An app does not see the code of an extension it embeds.
                     t.kind.ends_with("unit-test")
@@ -260,18 +443,47 @@ pub fn layout(
         })
         .collect();
     let mut names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
-    let rest: BTreeSet<usize> = (0..files.len())
-        .filter(|i| !own.iter().any(|o| o.contains(i)))
+    // What tells the groups of one module apart.
+    let mut labels: Vec<String> = targets
+        .iter()
+        .map(|t| match t.dir.as_str() {
+            "" => t.name.clone(),
+            dir => format!("{dir}/{}", t.name),
+        })
         .collect();
-    if !rest.is_empty() {
-        needs.push(
-            app.or((!targets.is_empty()).then_some(0))
-                .into_iter()
-                .collect(),
-        );
-        own.push(rest);
-        names.push(String::new());
+    let named: BTreeSet<usize> = own.iter().flatten().copied().collect();
+    left_out.retain(|i| !named.contains(i));
+    let mut projects: Vec<(PathBuf, usize)> = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        let dir = below(root, &target.dir);
+        match projects.iter_mut().find(|(d, _)| *d == dir) {
+            Some((_, main)) if !is_app(main) && is_app(&i) => *main = i,
+            Some(_) => {}
+            None => projects.push((dir, i)),
+        }
     }
+    // The nearest project first.
+    projects.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.components().count()));
+    let mut rest: BTreeMap<Option<usize>, BTreeSet<usize>> = BTreeMap::new();
+    for (i, file) in files.iter().enumerate() {
+        if !named.contains(&i) && !left_out.contains(&i) {
+            let project = projects.iter().find(|(dir, _)| file.starts_with(dir));
+            rest.entry(project.map(|p| p.1)).or_default().insert(i);
+        }
+    }
+    for (main, files) in rest {
+        needs.push(main.into_iter().collect());
+        own.push(files);
+        names.push(String::new());
+        labels.push(main.map_or(String::new(), |i| targets[i].dir.clone()));
+    }
+    let apart = (!left_out.is_empty()).then(|| {
+        needs.push(Vec::new());
+        own.push(left_out);
+        names.push(format!("{module}_left_out"));
+        labels.push(String::new());
+        own.len() - 1
+    });
     // What each target is compiled with: its files and those of the targets it uses.
     let count = own.len();
     let mut with: Vec<BTreeSet<usize>> = Vec::new();
@@ -303,7 +515,8 @@ pub fn layout(
         if (0..first).any(|i| joined[i] == joined[first]) {
             continue;
         }
-        let name = match app.filter(|a| members.contains(a)) {
+        let app = members.iter().copied().find(is_app);
+        let name = match app {
             Some(app) => module_name(&names[app]),
             None if names[first].is_empty() => module.to_owned(),
             None => module_name(&names[first]),
@@ -320,8 +533,26 @@ pub fn layout(
         let mut views = Vec::new();
         for &i in &members {
             if !with[i].is_empty() {
-                let name = format!("{unique}/{}", names[i]);
-                views.extend(variants(&name, &unique, &paths(&with[i]))?);
+                let name = format!("{unique}/{}", labels[i]);
+                match variants(&name, &unique, &paths(&with[i])) {
+                    Ok(groups) => views.extend(groups),
+                    // Not a reason to have no index of the rest.
+                    Err(_) if apart == Some(first) => {}
+                    Err(why) => return Err(why),
+                }
+            }
+        }
+        if apart == Some(first) {
+            out.builds.extend(views.iter().cloned());
+            out.views.extend(views);
+            continue;
+        }
+        for target in members.iter().filter_map(|&i| targets.get(i)) {
+            let name = module_name(&target.name);
+            if name != unique
+                && (target.kind.contains("framework") || target.kind.contains("library"))
+            {
+                out.names.insert(name);
             }
         }
         let all: BTreeSet<usize> = members
@@ -351,6 +582,9 @@ pub fn layout(
         }
         out.views.extend(views);
     }
+    for group in &out.builds {
+        out.names.remove(&group.module);
+    }
     Ok(out)
 }
 fn join(joined: &mut [usize], a: usize, b: usize) {
@@ -362,7 +596,7 @@ fn join(joined: &mut [usize], a: usize, b: usize) {
     }
 }
 /// `path` below `root`, `.` and `..` resolved as text. What it names outside is no source.
-fn below(root: &Path, path: &str) -> PathBuf {
+pub fn below(root: &Path, path: &str) -> PathBuf {
     let mut out = root.to_path_buf();
     for part in path.split('/') {
         match part {
@@ -658,7 +892,8 @@ mod tests {
         Target {
             name: name.to_owned(),
             kind: kind.to_owned(),
-            sources: all(sources),
+            dir: String::new(),
+            sources: sources.iter().map(|s| (*s).into()).collect(),
             needs: all(needs),
         }
     }
@@ -850,9 +1085,8 @@ mod tests {
   L = { isa = PBXGroup; children = ( L, F4 ); path = l; sourceTree = "<group>"; };
   Y = { isa = PBXFileSystemSynchronizedRootGroup; path = Ext; sourceTree = "<group>"; };
 }; }"#;
-        let mut targets = Objects::parse(text).unwrap().targets();
-        // A group that holds itself ends somewhere, and names no file there is.
-        assert!(targets[0].sources.pop().unwrap().ends_with("l/l.swift"));
+        // A group that holds itself names no file.
+        let targets = Objects::parse(text).unwrap().targets();
         assert_eq!(
             targets,
             [
@@ -864,6 +1098,173 @@ mod tests {
                 ),
                 target("App Ext", "app-extension", &["Shared/s.swift", "Ext"], &[]),
             ]
+        );
+    }
+
+    #[test]
+    fn what_a_synchronized_folder_leaves_out() {
+        let text = r#"{ objects = {
+  T1 = { isa = PBXNativeTarget; name = App; fileSystemSynchronizedGroups = ( Y );
+         productType = "com.apple.product-type.application"; };
+  T2 = { isa = PBXNativeTarget; name = Ext; productType = "com.apple.product-type.app-extension"; };
+  Y = { isa = PBXFileSystemSynchronizedRootGroup; path = App; exceptions = ( E1, E2 ); sourceTree = "<group>"; };
+  E1 = { isa = PBXFileSystemSynchronizedBuildFileExceptionSet; membershipExceptions = ( Info.plist, Old/a.swift, Deep ); target = T1; };
+  E2 = { isa = PBXFileSystemSynchronizedBuildFileExceptionSet; membershipExceptions = ( Old/b.swift ); target = T2; };
+}; }"#;
+        let targets = Objects::parse(text).unwrap().targets();
+        let files = [
+            "App/Deep/d.swift",
+            "App/Old/a.swift",
+            "App/Old/b.swift",
+            "App/a.swift",
+            "new.swift",
+        ];
+        let layout = plan(&files, &targets, &[]);
+        assert_eq!(
+            shown(&layout.builds),
+            [
+                "App: App/Old/b.swift App/a.swift new.swift",
+                "Whole_left_out: App/Deep/d.swift App/Old/a.swift",
+            ]
+        );
+    }
+
+    #[test]
+    fn patterns_of_xcodegen() {
+        for (pattern, path, yes) in [
+            ("a.swift", "a.swift", true),
+            ("a.swift", "b/a.swift", false),
+            ("**/a.swift", "a.swift", true),
+            ("**/a.swift", "b/c/a.swift", true),
+            ("*.swift", "b/a.swift", false),
+            ("b/*", "b/a.swift", true),
+            ("b/*", "b/c/a.swift", false),
+            ("b/**", "b/c/a.swift", true),
+            ("b/**/a.*", "b/a.swift", true),
+            ("./b/", "b", true),
+            ("*a*b?", "xaybz", true),
+            ("*a*b?", "xayb", false),
+        ] {
+            assert_eq!(matches(pattern, path), yes, "{pattern} {path}");
+        }
+        let long = "a".repeat(5000);
+        assert!(!matches(&"*a".repeat(2000), &format!("{long}b")));
+        let source = Source {
+            path: "App".to_owned(),
+            includes: vec!["In".to_owned(), "*.swift".to_owned()],
+            excludes: vec!["In/Old".to_owned(), "**/*Tests.swift".to_owned()],
+            ..Source::default()
+        };
+        for (file, yes) in [
+            ("a.swift", true),
+            ("In/x/b.swift", true),
+            ("In/Old/b.swift", false),
+            ("Out/b.swift", false),
+            ("aTests.swift", false),
+        ] {
+            assert_eq!(source.takes(file), yes, "{file}");
+        }
+        let idle = Source {
+            idle: true,
+            ..Source::from("App")
+        };
+        assert!(!idle.takes("a.swift"));
+    }
+
+    /// Two projects below one root that share a folder, and a file of neither.
+    #[test]
+    fn projects_of_one_root() {
+        let mut targets = [
+            target("App", "application", &["Sources", "../Shared"], &["Kit"]),
+            target("Kit", "framework", &["Kit"], &[]),
+            target("App", "application", &["Sources", "../Shared"], &["Kit"]),
+        ];
+        targets[0].dir = "ios".to_owned();
+        targets[1].dir = "ios".to_owned();
+        targets[2].dir = "mac".to_owned();
+        let files = [
+            "Shared/s.swift",
+            "ios/Kit/k.swift",
+            "ios/Sources/a.swift",
+            "ios/new.swift",
+            "mac/Sources/m.swift",
+            "script.swift",
+        ];
+        let layout = plan(&files, &targets, &[]);
+        assert_eq!(
+            shown(&layout.builds),
+            [
+                "App: Shared/s.swift ios/Kit/k.swift ios/Sources/a.swift ios/new.swift mac/Sources/m.swift",
+                "Whole: script.swift"
+            ]
+        );
+        assert_eq!(
+            shown(&layout.views),
+            [
+                "App: Shared/s.swift ios/Kit/k.swift ios/Sources/a.swift",
+                "App: ios/Kit/k.swift",
+                "App: Shared/s.swift mac/Sources/m.swift",
+                "App: Shared/s.swift ios/Kit/k.swift ios/Sources/a.swift ios/new.swift",
+                "Whole: script.swift"
+            ]
+        );
+        assert_eq!(layout.names.iter().collect::<Vec<_>>(), ["Kit"]);
+        let names: BTreeSet<_> = layout.views.iter().map(|g| &g.name).collect();
+        assert_eq!(names.len(), layout.views.len());
+    }
+
+    /// Phases and files named again and again are not multiplied.
+    #[test]
+    fn a_small_project_file_stays_small() {
+        let mut text = "{ objects = { P = { isa = PBXSourcesBuildPhase; files = (".to_owned();
+        text.push_str(&"B,".repeat(2000));
+        text.push_str(
+            "); }; B = { isa = PBXBuildFile; fileRef = F; }; F = { isa = PBXFileReference; path = \"",
+        );
+        text.push_str(&"x".repeat(4000));
+        text.push_str("\"; sourceTree = SOURCE_ROOT; };");
+        let one = format!(
+            "{text} T = {{ isa = PBXNativeTarget; name = A; buildPhases = ({}); }}; }}; }}",
+            "P,".repeat(2000)
+        );
+        assert_eq!(Objects::parse(&one).unwrap().targets()[0].sources.len(), 1);
+        // Many targets with the phase each: more than any project has, so none is read.
+        let mut many = text;
+        for n in 0..=TARGETS_LIMIT {
+            many.push_str(&format!(
+                "T{n} = {{ isa = PBXNativeTarget; buildPhases = (P); }};"
+            ));
+        }
+        assert!(
+            Objects::parse(&format!("{many} }}; }}"))
+                .unwrap()
+                .targets()
+                .is_empty()
+        );
+        let mut wide = "{ objects = { P = { isa = PBXSourcesBuildPhase; files = (".to_owned();
+        for n in 0..400 {
+            wide.push_str(&format!("B{n},"));
+        }
+        wide.push_str("); };");
+        for n in 0..400 {
+            wide.push_str(&format!("B{n} = {{ isa = PBXBuildFile; fileRef = F{n}; }}; F{n} = {{ isa = PBXFileReference; path = f{n}; sourceTree = \"<group>\"; }};"));
+        }
+        let group: Vec<String> = (0..400).map(|n| format!("F{n}")).collect();
+        wide.push_str(&format!(
+            "G = {{ isa = PBXGroup; path = \"{}\"; children = ({}); sourceTree = SOURCE_ROOT; }};",
+            "y".repeat(4000),
+            group.join(",")
+        ));
+        for n in 0..100 {
+            wide.push_str(&format!(
+                "T{n} = {{ isa = PBXNativeTarget; buildPhases = (P); }};"
+            ));
+        }
+        assert!(
+            Objects::parse(&format!("{wide} }}; }}"))
+                .unwrap()
+                .targets()
+                .is_empty()
         );
     }
 

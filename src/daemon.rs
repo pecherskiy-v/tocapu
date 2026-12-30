@@ -323,6 +323,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             reply(&mut conn, object(vec![("text", string(&text))]));
             if hello.str_at("cmd") == Some("stop") {
                 state.shutdown();
+                state.shared.stop_indexing();
                 state.wait_for_end();
             }
         }
