@@ -1,4 +1,5 @@
 mod agents;
+mod confine;
 mod daemon;
 mod dart;
 mod edit;

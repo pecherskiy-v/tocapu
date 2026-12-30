@@ -73,7 +73,7 @@ pub fn run(home: &Path, started: &str, life: u64, idle: u64) -> Result<(), Strin
         sessions: Mutex::new(HashMap::new()),
         idle: Mutex::new(Instant::now()),
         stopping: AtomicBool::new(false),
-        ended: AtomicBool::new(false),
+        ended: Mutex::new(false),
         had_session: AtomicBool::new(false),
         calls: Mutex::new(0),
     });
@@ -116,8 +116,9 @@ pub fn run(home: &Path, started: &str, life: u64, idle: u64) -> Result<(), Strin
         thread::sleep(Duration::from_millis(20));
     }
     state.shared.stop();
+    let mut ended = state.ended.lock().unwrap();
     log(home, "daemon.log", "exit");
-    state.ended.store(true, Ordering::SeqCst);
+    *ended = true;
     Ok(())
 }
 type Session = (Arc<crate::tools::Tools>, String);
@@ -128,8 +129,8 @@ struct State {
     sessions: Mutex<HashMap<String, Session>>,
     idle: Mutex<Instant>,
     stopping: AtomicBool,
-    /// The language servers are stopped too.
-    ended: AtomicBool,
+    /// The language servers are stopped too, and nothing is written to the home folder any more.
+    ended: Mutex<bool>,
     had_session: AtomicBool,
     calls: Mutex<usize>,
 }
@@ -141,10 +142,18 @@ impl State {
         }
         let _ = crate::pipe::connect(&self.home, Duration::from_millis(100));
     }
+    /// For the threads of connections: they can outlive `run`, and a line written then would bring back
+    /// a home folder that is being deleted.
+    fn log(&self, message: &str) {
+        let ended = self.ended.lock().unwrap();
+        if !*ended {
+            log(&self.home, "daemon.log", message);
+        }
+    }
     /// Keeps the connection of `stop` open: it ends with this process, and that is how `stop` sees that
     /// all is over.
     fn wait_for_end(&self) {
-        while !self.ended.load(Ordering::SeqCst) {
+        while !*self.ended.lock().unwrap() {
             thread::sleep(Duration::from_millis(20));
         }
         // The process is gone by then, unless the daemon runs inside another program (tests).
@@ -192,7 +201,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             env!("CARGO_PKG_VERSION"),
         )
     {
-        log(&state.home, "daemon.log", "retire");
+        state.log("retire");
         reply(
             &mut conn,
             object(vec![
@@ -229,7 +238,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
                 .unwrap()
                 .insert(id.into(), (tools.clone(), description));
             state.had_session.store(true, Ordering::SeqCst);
-            log(&state.home, "daemon.log", &format!("session opened {id}"));
+            state.log(&format!("session opened {id}"));
             reply(
                 &mut conn,
                 object(vec![
@@ -249,7 +258,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             if sessions.is_empty() {
                 *state.idle.lock().unwrap() = Instant::now();
             }
-            log(&state.home, "daemon.log", &format!("session closed {id}"));
+            state.log(&format!("session closed {id}"));
         }
         "call" => {
             let tools = state
@@ -268,7 +277,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
                 }
                 let result = tools.call(hello.str_at("tool").unwrap_or(""), hello.get("args"));
                 if result.is_err() {
-                    log(&state.home, "daemon.log", "call failed");
+                    state.log("call failed");
                 }
                 let failed = result.is_err();
                 let text = result.unwrap_or_else(|e| e);
@@ -602,8 +611,12 @@ mod tests {
         let _ = pipe::read_line(&mut BufReader::new(newer));
         let log = fs::read_to_string(home.join("logs/daemon.log")).unwrap();
         assert!(log.trim_end().ends_with(" exit"), "{log}");
-        drop(session);
         daemon.join().unwrap();
+        // The thread of a session sees its end only now and must write nothing more.
+        drop(session);
+        thread::sleep(Duration::from_millis(300));
+        let after = fs::read_to_string(home.join("logs/daemon.log")).unwrap();
+        assert_eq!(after, log);
         let _ = fs::remove_dir_all(home); // Windows may still hold the log file
     }
 }

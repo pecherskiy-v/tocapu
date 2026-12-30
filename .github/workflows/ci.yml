@@ -25,7 +25,8 @@ jobs:
       - run: rustup component add rust-analyzer
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --release
+      # The output says which tests were skipped for want of a language server.
+      - run: cargo test --release --no-fail-fast -- --show-output
       - name: No crates
         shell: bash
         run: |

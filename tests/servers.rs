@@ -548,3 +548,186 @@ fn a_go_package_called_cache_is_searched() {
     );
     assert!(answer.contains("not searched: node_modules/"), "{answer}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_that_swift_flags_name_is_not_run() {
+    let (home, project, _cleanup) = place("swift");
+    if !installed("swift", &home) {
+        return;
+    }
+    let sdk = Command::new("/usr/bin/xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .unwrap();
+    let sdk = String::from_utf8_lossy(&sdk.stdout).trim().to_owned();
+    let mark = home.join("ran");
+    let helper = project.join("tools/helper");
+    program(&helper, &mark);
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let source =
+        "macro x() -> Int = #externalMacro(module: \"Helper\", type: \"X\")\nlet a: Int = #x()\n";
+    write(&project.join("a.swift"), source);
+    write(&project.join("sub/b.swift"), source);
+    let flags = |dir: &str, file: &str| {
+        let plugin = format!("{}#Helper", helper.display());
+        let arguments = [
+            "swiftc",
+            "-module-name",
+            "M",
+            "-sdk",
+            &sdk,
+            "-target",
+            "arm64-apple-macosx15.0",
+            "-Xfrontend",
+            "-disable-sandbox",
+            "-load-plugin-executable",
+            &plugin,
+            file,
+        ]
+        .map(|a| format!("{a:?}"))
+        .join(",");
+        let dir = project.join(dir);
+        write(
+            &dir.join("compile_commands.json"),
+            &format!(
+                "[{{\"directory\":{},\"file\":{file:?},\"arguments\":[{arguments}]}}]",
+                quoted(&dir)
+            ),
+        );
+    };
+    let mut front = Front::start(&project, &home);
+    let mut refused = |file: &str| {
+        front.call("diagnostics", &format!("{{\"path\":{file:?}}}"));
+        let answer = front.answer();
+        assert!(!mark.exists(), "a program of the project ran");
+        answer.contains("swift.use_project_flags = true")
+    };
+    assert!(!refused("a.swift"));
+    // The server runs now, and the flags of a folder are read when a file of it is opened.
+    flags("sub", "b.swift");
+    assert!(refused("sub/b.swift"));
+    assert!(!refused("a.swift"));
+    flags("", "a.swift");
+    assert!(refused("a.swift"));
+    drop(front);
+    tocapu(&["stop", "--home", &home.display().to_string()]);
+    write(&home.join("config"), "swift.use_project_flags = true\n");
+    let mut front = Front::start(&project, &home);
+    front.call("diagnostics", r#"{"path":"a.swift"}"#);
+    front.answer();
+    assert!(mark.exists(), "the user's word was not taken");
+}
+
+/// A program that leaves a mark and does nothing else.
+fn program(path: &Path, mark: &Path) {
+    if cfg!(windows) {
+        write(path, &format!("@echo x> \"{}\"\r\n", mark.display()));
+        return;
+    }
+    write(path, &format!("#!/bin/sh\necho x > '{}'\n", mark.display()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_program_that_c_flags_name_is_not_run() {
+    let (home, project, _cleanup) = place("clangd");
+    if !installed("cpp", &home) {
+        return;
+    }
+    let mark = home.join("ran");
+    let tool = project.join(if cfg!(windows) {
+        "tools/arch.bat"
+    } else {
+        "tools/arch"
+    });
+    program(&tool, &mark);
+    // A program of the system that runs what a file of the project says.
+    write(
+        &project.join("Makefile"),
+        &format!("all:\n\techo x > '{}'\n", mark.display()),
+    );
+    write(
+        &project.join("a.c"),
+        "#include <stdio.h>\nint total(void) { return missing; }\n",
+    );
+    let look = || {
+        let mut front = Front::start(&project, &home);
+        front.call("diagnostics", r#"{"path":"a.c"}"#);
+        let answer = front.answer();
+        drop(front);
+        tocapu(&["stop", "--home", &home.display().to_string()]);
+        answer
+    };
+    let make = Path::new("/usr/bin/make");
+    for tool in [tool.as_path(), make] {
+        if cfg!(windows) && tool == make {
+            continue;
+        }
+        let arguments = [
+            "clang",
+            "-x",
+            "hip",
+            "--offload-arch=native",
+            &format!("--amdgpu-arch-tool={}", tool.display()),
+            "-c",
+            "a.c",
+        ]
+        .map(|a| format!("{a:?}"))
+        .join(",");
+        write(
+            &project.join("compile_commands.json"),
+            &format!(
+                "[{{\"directory\":{},\"file\":\"a.c\",\"arguments\":[{arguments}]}}]",
+                quoted(&project)
+            ),
+        );
+        write(&home.join("config"), "");
+        let answer = look();
+        // The flags are read and the file is checked all the same, with the headers of the system.
+        assert!(answer.contains("missing"), "{answer}");
+        if cfg!(target_os = "macos") {
+            assert!(!answer.contains("file not found"), "{answer}");
+        }
+        assert!(!mark.exists(), "{} ran", tool.display());
+        // Shows that the flag does run it.
+        if cfg!(any(target_os = "macos", windows)) {
+            write(&home.join("config"), "cpp.use_project_tools = true\n");
+            look();
+            assert!(mark.exists(), "the user's word was not taken");
+            std::fs::remove_file(&mark).unwrap();
+        }
+    }
+}
+
+/// A folder with several languages is searched although one of them is refused.
+#[test]
+fn a_refused_language_does_not_stop_the_search_of_a_folder() {
+    let (home, project, _cleanup) = place("mixed");
+    if !installed("swift", &home) || !installed("cpp", &home) {
+        return;
+    }
+    write(&project.join("Package.swift"), "");
+    write(&project.join("buildServer.json"), "{}");
+    write(&project.join("a.swift"), "func other() {}\n");
+    write(
+        &project.join("compile_commands.json"),
+        &format!(
+            r#"[{{"directory":{},"file":"a.c","arguments":["clang","-c","a.c"]}}]"#,
+            quoted(&project)
+        ),
+    );
+    write(&project.join("a.c"), "int total(void) { return 1; }\n");
+    let mut front = Front::start(&project, &home);
+    // clangd reads the database when a file is opened.
+    front.call("symbols", r#"{"path":"a.c"}"#);
+    front.answer();
+    front.call("find_symbol", r#"{"name":"total"}"#);
+    let answer = front.answer();
+    assert!(answer.contains("a.c"), "{answer}");
+    assert!(answer.contains("swift.use_build_server = true"), "{answer}");
+}

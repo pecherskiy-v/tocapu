@@ -387,6 +387,8 @@ type Pending = HashMap<u64, mpsc::Sender<Value>>;
 type Relay = Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
 pub struct Client {
     language: lang::Lang,
+    /// What a Swift project must not have (DESIGN §6.4).
+    swift: Option<crate::confine::Swift>,
     child: Mutex<Child>,
     #[cfg(windows)]
     job: Mutex<Option<Job>>,
@@ -1193,6 +1195,16 @@ impl Client {
         if matches!(language, lang::Lang::TypeScript | lang::Lang::Vue) && !command.env.is_empty() {
             lang::write_node_guard(home).map_err(Error::Other)?;
         }
+        let swift = (language == lang::Lang::Swift).then(|| crate::confine::Swift::new(root, home));
+        if let Some(swift) = &swift {
+            swift.check_root().map_err(Error::Other)?;
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        let command = if language == lang::Lang::Cpp {
+            crate::confine::clangd(command, root, home).map_err(Error::Other)?
+        } else {
+            command
+        };
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args);
         cmd.envs(command.env.iter().map(|(k, v)| (k, v)));
@@ -1220,9 +1232,24 @@ impl Client {
             HashMap::new()
         };
         let spawned = Instant::now();
-        let mut child = cmd.spawn().map_err(|e| Error::Other(e.to_string()))?;
         #[cfg(windows)]
-        let job = Job::attach(&child, home);
+        let (mut child, job) = if language == lang::Lang::Cpp
+            && !crate::confine::clangd_is_free(home)
+        {
+            let (child, job) = spawn_alone(&mut cmd, home).map_err(|e| {
+                    Error::Other(format!(
+                        "clangd was not started: it could not be kept from starting programs of the project ({e}). For projects you trust, write `cpp.use_project_tools = true` in {}",
+                        home.join("config").display()
+                    ))
+                })?;
+            (child, Some(job))
+        } else {
+            let child = cmd.spawn().map_err(|e| Error::Other(e.to_string()))?;
+            let job = Job::attach(&child, home, None);
+            (child, job)
+        };
+        #[cfg(not(windows))]
+        let mut child = cmd.spawn().map_err(|e| Error::Other(e.to_string()))?;
         let stdin = child
             .stdin
             .take()
@@ -1249,6 +1276,7 @@ impl Client {
         }
         let c = Arc::new(Self {
             language,
+            swift,
             child: Mutex::new(child),
             #[cfg(windows)]
             job: Mutex::new(job),
@@ -1600,6 +1628,9 @@ impl Client {
         Err(Error::Timeout)
     }
     pub fn open(&self, path: &Path, text: &str) -> Result<bool, Error> {
+        if let Some(swift) = &self.swift {
+            swift.check_file(path).map_err(Error::Other)?;
+        }
         let mut docs = lock(&self.docs);
         let uri = s(&uri(path));
         let used = self.doc_clock.fetch_add(1, Ordering::Relaxed);
@@ -2378,7 +2409,7 @@ impl Drop for Client {
 }
 
 #[cfg(windows)]
-struct Job(*mut std::ffi::c_void);
+pub struct Job(*mut std::ffi::c_void);
 #[cfg(windows)]
 unsafe impl Send for Job {}
 #[cfg(windows)]
@@ -2415,6 +2446,17 @@ struct ExtendedLimits {
     peak_job: usize,
 }
 #[cfg(windows)]
+#[repr(C)]
+struct ThreadEntry {
+    size: u32,
+    usage: u32,
+    thread: u32,
+    process: u32,
+    base_priority: i32,
+    delta_priority: i32,
+    flags: u32,
+}
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(
@@ -2428,11 +2470,17 @@ unsafe extern "system" {
         length: u32,
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut std::ffi::c_void;
+    fn Thread32First(snapshot: *mut std::ffi::c_void, entry: *mut ThreadEntry) -> i32;
+    fn Thread32Next(snapshot: *mut std::ffi::c_void, entry: *mut ThreadEntry) -> i32;
+    fn OpenThread(access: u32, inherit: i32, thread: u32) -> *mut std::ffi::c_void;
+    fn ResumeThread(thread: *mut std::ffi::c_void) -> u32;
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 #[cfg(windows)]
 impl Job {
-    fn attach(child: &Child, home: &Path) -> Option<Self> {
+    /// `most` is how many processes there can be in it at once: Windows refuses to start another.
+    fn attach(child: &Child, home: &Path, most: Option<u32>) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
         unsafe {
             let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
@@ -2442,6 +2490,10 @@ impl Job {
             }
             let mut limits: ExtendedLimits = std::mem::zeroed();
             limits.basic.flags = 0x2000;
+            if let Some(most) = most {
+                limits.basic.flags |= 0x8;
+                limits.basic.active = most;
+            }
             if SetInformationJobObject(
                 handle,
                 9,
@@ -2457,6 +2509,60 @@ impl Job {
             Some(Self(handle))
         }
     }
+}
+/// Starts a program that can start no other: it is created suspended, put into a job that holds one
+/// process, and only then runs. Without a console, because Windows starts a program for that too. A
+/// shim that starts the real program ends here.
+#[cfg(windows)]
+pub fn spawn_alone(command: &mut Command, home: &Path) -> io::Result<(Child, Job)> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x8;
+    const CREATE_SUSPENDED: u32 = 0x4;
+    let mut child = command
+        .creation_flags(DETACHED_PROCESS | CREATE_SUSPENDED)
+        .spawn()?;
+    let job = Job::attach(&child, home, Some(1))
+        .ok_or_else(|| io::Error::other("no job object"))
+        .and_then(|job| resume(child.id()).map(|()| job));
+    match job {
+        Ok(job) => Ok((child, job)),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+/// The standard library gives no handle to the first thread of a child, so it is looked up.
+#[cfg(windows)]
+fn resume(process: u32) -> io::Result<()> {
+    const THREADS: u32 = 0x4;
+    const SUSPEND_RESUME: u32 = 0x2;
+    let mut resumed = false;
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(THREADS, 0);
+        if snapshot as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry: ThreadEntry = std::mem::zeroed();
+        entry.size = std::mem::size_of::<ThreadEntry>() as u32;
+        let mut more = Thread32First(snapshot, &mut entry);
+        while more != 0 {
+            if entry.process == process {
+                let thread = OpenThread(SUSPEND_RESUME, 0, entry.thread);
+                if !thread.is_null() {
+                    resumed |= ResumeThread(thread) != u32::MAX;
+                    CloseHandle(thread);
+                }
+            }
+            entry.size = std::mem::size_of::<ThreadEntry>() as u32;
+            more = Thread32Next(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
+    resumed
+        .then_some(())
+        .ok_or_else(|| io::Error::other("its first thread did not start"))
 }
 #[cfg(windows)]
 impl Drop for Job {
@@ -2956,6 +3062,39 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "{what}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_program_started_alone_starts_no_other() {
+        let dir = std::env::temp_dir().join(format!("tocapu-job-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for alone in [false, true] {
+            let mut command = Command::new("cmd");
+            command
+                .args(["/d", "/q"])
+                .current_dir(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut child, job) = if alone {
+                let (child, job) = spawn_alone(&mut command, &dir).unwrap();
+                (child, Some(job))
+            } else {
+                (command.spawn().unwrap(), None)
+            };
+            let line = format!(
+                "echo x> itself-{alone}\r\ncmd /d /c \"echo x> other-{alone}\"\r\nexit\r\n"
+            );
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(line.as_bytes()).unwrap();
+            drop(input);
+            child.wait().unwrap();
+            drop(job);
+            assert!(dir.join(format!("itself-{alone}")).exists(), "{alone}");
+            assert_eq!(dir.join(format!("other-{alone}")).exists(), !alone);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn a_server_that_does_not_read_holds_up_no_sender() {
