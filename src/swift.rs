@@ -2572,6 +2572,8 @@ mod tests {
         assert_eq!(args[1..5], ["-module-name", "ThemeMobile", "-sdk", "/SDK"]);
         assert_eq!(args[6], format!("{}-apple-ios18.0-simulator", arch()));
         assert!(args.windows(2).any(|w| w == ["-swift-version", "6"]));
+        let modules = Path::new("/X").join("modules");
+        let modules = modules.to_string_lossy().into_owned();
         assert_eq!(
             args[args.len() - 9..],
             [
@@ -2581,7 +2583,7 @@ mod tests {
                 "-I",
                 "/PLAT/Developer/usr/lib",
                 "-I",
-                "/X/modules",
+                modules.as_str(),
                 "-index-store-path",
                 "/X/store",
             ]
