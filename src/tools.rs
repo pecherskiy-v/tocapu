@@ -3077,8 +3077,8 @@ struct UseSite {
     line: u64,
     /// The line, trimmed.
     text: String,
-    /// Byte offset of the name in the file's text.
-    byte: usize,
+    /// Byte offsets of the name's uses on the line, in the file's text.
+    bytes: Vec<usize>,
 }
 /// At most this many possible uses are asked of the server, within this time.
 const USES_ASKED: usize = 120;
@@ -3158,13 +3158,13 @@ fn scan_names(
                     let file_line = file_name_here
                         && file_name.is_some_and(|f| crate::php::holds_file_name(content, f));
                     let indent = content.len() - content.trim_start().len();
-                    for first in &uses {
+                    if let Some(first) = uses.first() {
                         scan.uses.push(UseSite {
                             path: path.clone(),
                             rel: rel.clone(),
                             line: line_number,
                             text: shortened(content.trim(), first - indent),
-                            byte: start + first,
+                            bytes: uses.iter().map(|at| start + at).collect(),
                         });
                     }
                     if uses.is_empty()
@@ -3209,7 +3209,7 @@ fn scan_names(
 
 /// At most 200 characters of `line` around byte `at`: a minified file is one line.
 fn shortened(line: &str, at: usize) -> String {
-    if line.chars().count() <= 200 {
+    if line.chars().nth(200).is_none() {
         return line.to_owned();
     }
     let before = line[..at].chars().rev().take(80).map(char::len_utf8);
@@ -3249,54 +3249,58 @@ fn resolved_uses(
             left(&mut out);
             continue;
         }
-        asked += 1;
         let text = match texts.entry(site.path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(project_text(root, &site.path).unwrap_or_default())
             }
         };
-        let Some(position) = crate::edit::byte_position(text, site.byte, encoding) else {
-            left(&mut out);
-            continue;
-        };
         if client.open(&site.path, text).is_err() {
             left(&mut out);
             continue;
         }
-        let params = crate::lsp::obj(vec![
-            (
-                "textDocument",
-                crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&site.path)))]),
-            ),
-            (
-                "position",
-                crate::lsp::obj(vec![
-                    ("line", Value::Num(position.line as f64)),
-                    ("character", Value::Num(position.character as f64)),
-                ]),
-            ),
-        ]);
-        let result = client
-            .request(
-                "textDocument/definition",
-                params,
-                end.saturating_duration_since(Instant::now()),
-            )
-            .unwrap_or(Value::Null);
-        let resolved = definition_locations(&result);
-        let to_renamed = resolved.iter().any(|(path, range)| {
-            serving(declaring) == *path
-                && selection.is_some_and(|s| {
-                    s.start.line <= range.start.line && range.start.line <= s.end.line
-                })
-        });
-        if resolved.is_empty() || to_renamed {
-            left(&mut out);
+        // Of several uses on one line, the line is said once, at the first that is left.
+        for byte in &site.bytes {
+            let position = crate::edit::byte_position(text, *byte, encoding);
+            let Some(position) = position.filter(|_| Instant::now() < end && asked < USES_ASKED)
+            else {
+                left(&mut out);
+                break;
+            };
+            asked += 1;
+            let params = crate::lsp::obj(vec![
+                (
+                    "textDocument",
+                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&site.path)))]),
+                ),
+                (
+                    "position",
+                    crate::lsp::obj(vec![
+                        ("line", Value::Num(position.line as f64)),
+                        ("character", Value::Num(position.character as f64)),
+                    ]),
+                ),
+            ]);
+            let result = client
+                .request(
+                    "textDocument/definition",
+                    params,
+                    end.saturating_duration_since(Instant::now()),
+                )
+                .unwrap_or(Value::Null);
+            let resolved = definition_locations(&result);
+            let to_renamed = resolved.iter().any(|(path, range)| {
+                serving(declaring) == *path
+                    && selection.is_some_and(|s| {
+                        s.start.line <= range.start.line && range.start.line <= s.end.line
+                    })
+            });
+            if resolved.is_empty() || to_renamed {
+                left(&mut out);
+                break;
+            }
         }
     }
-    // Of several uses on one line, the line is said once.
-    out.dedup_by(|a, b| (&a.0, a.1) == (&b.0, b.1));
     out
 }
 
@@ -6870,7 +6874,7 @@ let b = OldName
         );
         assert_eq!(scan.uses[0].text, "$x->parse($data);");
         let text = std::fs::read_to_string(t.0.join("src/a.php")).unwrap();
-        assert!(text[scan.uses[0].byte..].starts_with("parse("));
+        assert!(text[scan.uses[0].bytes[0]..].starts_with("parse("));
         // The comment and the string are the other remaining names; the use is not.
         assert_eq!(
             scan.leftovers,

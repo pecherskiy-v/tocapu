@@ -174,19 +174,21 @@ impl Objects {
             return None;
         }
         // Xcode 16: what a target leaves out of a folder it has, or takes of one it has not.
-        let mut exceptions: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+        // By target and folder; the files are listed only where they are counted.
+        let mut exceptions: BTreeMap<&str, BTreeMap<&str, Vec<&Value>>> = BTreeMap::new();
         for (id, folder) in &self.0 {
-            for set in self.list(folder, "exceptions") {
+            let mut seen = BTreeSet::new();
+            for set in once(self.list(folder, "exceptions"), &mut seen) {
                 let set = self.isa(set, "PBXFileSystemSynchronizedBuildFileExceptionSet");
                 if let Some(set) = set
                     && let Some(target) = set.str_at("target")
                 {
-                    exceptions.push((id, target, self.list(set, "membershipExceptions")));
+                    let folders = exceptions.entry(target).or_default();
+                    folders.entry(id).or_default().push(set);
                 }
             }
         }
-        exceptions.sort();
-        exceptions.dedup();
+        let none = BTreeMap::new();
         let mut left = SOURCES_LIMIT;
         let mut spend = |bytes: usize| {
             left = left.checked_sub(bytes + 1)?;
@@ -203,6 +205,7 @@ impl Objects {
         let mut targets = Vec::new();
         for (id, target) in natives {
             let mut sources: Vec<Source> = Vec::new();
+            let exceptions = exceptions.get(id.as_str()).unwrap_or(&none);
             let (mut phases, mut files) = (BTreeSet::new(), BTreeSet::new());
             for phase in once(self.list(target, "buildPhases"), &mut phases) {
                 let Some(phase) = self.isa(phase, "PBXSourcesBuildPhase") else {
@@ -225,28 +228,24 @@ impl Objects {
                     continue;
                 };
                 let mut source = Source::from(path.as_str());
-                for (_, _, files) in exceptions
-                    .iter()
-                    .filter(|(f, t, _)| *f == folder && *t == id.as_str())
-                {
-                    for file in files {
+                for set in exceptions.get(folder).into_iter().flatten() {
+                    for file in self.list(set, "membershipExceptions") {
                         spend(file.len())?;
-                        source.without.push((*file).to_owned());
+                        source.without.push(file.to_owned());
                     }
                 }
                 spend(path.len())?;
                 sources.push(source);
             }
-            for (folder, _, files) in exceptions
-                .iter()
-                .filter(|(f, t, _)| *t == id.as_str() && !folders.contains(f))
-            {
+            for (folder, sets) in exceptions.iter().filter(|(f, _)| !folders.contains(*f)) {
                 let Some(folder) = path(folder) else {
                     continue;
                 };
-                for file in files {
-                    spend(folder.len() + file.len())?;
-                    sources.push(format!("{folder}/{file}").as_str().into());
+                for set in sets {
+                    for file in self.list(set, "membershipExceptions") {
+                        spend(folder.len() + file.len())?;
+                        sources.push(format!("{folder}/{file}").as_str().into());
+                    }
                 }
             }
             let mut needs = Vec::new();
@@ -1228,6 +1227,28 @@ mod tests {
             "P,".repeat(2000)
         );
         assert_eq!(Objects::parse(&one).unwrap().targets()[0].sources.len(), 1);
+        // Nor are exception sets: one named again and again by a folder, or by many folders.
+        let mut sets = "{ objects = { T = { isa = PBXNativeTarget; name = A; fileSystemSynchronizedGroups = (Y); }; E = { isa = PBXFileSystemSynchronizedBuildFileExceptionSet; target = T; membershipExceptions = (".to_owned();
+        for n in 0..2000 {
+            sets.push_str(&format!("f{n},"));
+        }
+        sets.push_str(&format!(
+            "); }}; Y = {{ isa = PBXFileSystemSynchronizedRootGroup; path = A; sourceTree = SOURCE_ROOT; exceptions = ({}); }};",
+            "E,".repeat(20_000)
+        ));
+        let targets = Objects::parse(&format!("{sets} }}; }}")).unwrap().targets();
+        assert_eq!(targets[0].sources[0].without.len(), 2000);
+        for n in 0..5000 {
+            sets.push_str(&format!(
+                "Y{n} = {{ isa = PBXFileSystemSynchronizedRootGroup; path = A{n}; sourceTree = SOURCE_ROOT; exceptions = (E); }};"
+            ));
+        }
+        assert!(
+            Objects::parse(&format!("{sets} }}; }}"))
+                .unwrap()
+                .targets()
+                .is_empty()
+        );
         // Many targets with the phase each: more than any project has, so none is read.
         let mut many = text;
         for n in 0..=TARGETS_LIMIT {

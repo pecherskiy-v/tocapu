@@ -25,6 +25,8 @@ const OPTIONS: &str = "analysis_options.yaml";
 const INCLUDE_DEPTH: usize = 10;
 /// Files read for one options file. Links can give one file any number of paths.
 const INCLUDE_FILES: usize = 1000;
+/// How long a new options file can go unnoticed while the server runs.
+const WALK_KEPT: Duration = Duration::from_secs(5);
 
 /// Why the Dart server is not run in `root`: a plugin the project names, and no word of the
 /// user's. Asked before the start.
@@ -32,8 +34,9 @@ pub fn refusal(root: &Path, home: &Path) -> Option<String> {
     refused(root, home, below)
 }
 /// The same for a server that runs, before every request. The options files known are read
-/// each time; the walk through all folders, which finds new ones, is made again only after
-/// 20 times as long as it took: it is seconds in a project with a link to a large folder.
+/// each time; the walk through all folders, which finds new ones, is made again after 20
+/// times as long as it took, `WALK_KEPT` at most: it is seconds in a project with a link to
+/// a large folder.
 /// (The server itself starts a new plugin at once; this check only ends it afterwards.)
 pub fn refusal_again(root: &Path, home: &Path) -> Option<String> {
     type Known = HashMap<PathBuf, (Instant, Duration, Vec<PathBuf>)>;
@@ -42,7 +45,7 @@ pub fn refusal_again(root: &Path, home: &Path) -> Option<String> {
     refused(root, home, |root| {
         let before = known().as_ref().and_then(|k| k.get(root).cloned());
         if let Some((at, took, files)) = before
-            && at.elapsed() < took * 20
+            && at.elapsed() < (took * 20).min(WALK_KEPT)
         {
             return files;
         }

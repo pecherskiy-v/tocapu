@@ -9,6 +9,7 @@ use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -260,10 +261,16 @@ pub fn imported_from(outer: &Path, inner: &Path) -> bool {
     answer
 }
 
+/// The first file found that imports `inner`; none is found after `SEARCH`.
 fn importer(outer: &Path, inner: &Path) -> Option<PathBuf> {
+    const SEARCH: Duration = Duration::from_secs(20);
+    let end = Instant::now() + SEARCH;
     let mut folders = vec![outer.to_path_buf()];
     while let Some(dir) = folders.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if Instant::now() >= end {
+                return None;
+            }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -301,7 +308,7 @@ fn imports_folder(outer: &Path, inner: &Path, file: &Path) -> bool {
         && imports(&text).iter().any(|(module, name)| {
             let whole = match name {
                 Some(name) => format!("{module}.{name}"),
-                None => module.clone(),
+                None => module.to_string(),
             };
             if whole == folder {
                 return name.is_some() || inner.join("__init__.py").is_file();
@@ -321,13 +328,13 @@ fn imports_folder(outer: &Path, inner: &Path, file: &Path) -> bool {
             };
             there(&whole)
                 || there(module)
-                || *module == folder && inner.join("__init__.py").is_file()
+                || **module == *folder && inner.join("__init__.py").is_file()
         })
 }
 
 /// The absolute imports of a Python text: a module, and for `from module import name` the
 /// name. Read by lines; what stands in a string that looks like an import counts too.
-fn imports(text: &str) -> Vec<(String, Option<String>)> {
+fn imports(text: &str) -> Vec<(Rc<str>, Option<String>)> {
     let mut out = Vec::new();
     let mut lines = text.lines();
     let word = |text: &str| {
@@ -339,27 +346,39 @@ fn imports(text: &str) -> Vec<(String, Option<String>)> {
         // `import a; import b` and `if x: import a` are rare and not worth a parser.
         let line = code(line.trim_start());
         if let Some(rest) = line.strip_prefix("import ") {
-            out.extend(rest.split(',').map(|m| (word(m), None)));
+            out.extend(rest.split(',').map(|m| (word(m).into(), None)));
         } else if let Some((module, names)) = line
             .strip_prefix("from ")
             .and_then(|rest| rest.split_once(" import"))
         {
             let module = module.trim();
-            if module.starts_with('.') {
+            // Relative, or longer than a path can be.
+            if module.starts_with('.') || module.len() > 4096 {
                 continue;
             }
+            let module: Rc<str> = module.into();
             let mut names = names.to_owned();
-            let open = names.trim_start().starts_with('(');
-            while open && !names.contains(')') || names.trim_end().ends_with('\\') {
+            let goes_on = |line: &str| line.trim_end().ends_with('\\');
+            let mut open = names.trim_start().starts_with('(') && !names.contains(')');
+            let mut joined = goes_on(&names);
+            // Only the line that is added is looked at: a list may have any number of them.
+            while open || joined {
                 let Some(next) = lines.next() else {
                     break;
                 };
-                names = format!("{} {}", names.trim_end().trim_end_matches('\\'), code(next));
+                let next = code(next);
+                if joined {
+                    names.truncate(names.trim_end().trim_end_matches('\\').len());
+                }
+                names.push(' ');
+                names.push_str(&next);
+                open &= !next.contains(')');
+                joined = goes_on(&next);
             }
             out.extend(
                 names
                     .split(',')
-                    .map(|n| (module.to_owned(), Some(word(n))))
+                    .map(|n| (module.clone(), Some(word(n))))
                     .filter(|(_, n)| n.as_ref().is_some_and(|n| !n.is_empty())),
             );
         }
@@ -459,5 +478,27 @@ mod tests {
             assert_eq!(path.as_str(), Some(&*right.to_string_lossy()));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_import_lists_are_read_in_one_go() {
+        let names = |text: &str| -> Vec<String> {
+            imports(text)
+                .into_iter()
+                .map(|(module, name)| format!("{module}:{}", name.unwrap_or_default()))
+                .collect()
+        };
+        assert_eq!(
+            names(
+                "from a.b import (x, # one\n  y as z,\n\n  w)\nfrom c import d, \\\n  e\nimport f\n"
+            ),
+            ["a.b:x", "a.b:y", "a.b:w", "c:d", "c:e", "f:"]
+        );
+        let mut text = format!("from {} import (\n", "m".repeat(4000));
+        text.push_str(&"a,\n".repeat(300_000));
+        let start = Instant::now();
+        assert_eq!(imports(&text).len(), 300_000);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(imports(&format!("from {} import x\n", "m".repeat(5000))).is_empty());
     }
 }
