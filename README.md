@@ -81,23 +81,41 @@ tocapu does not ship them; it finds the ones on your machine.
 | Vue | vue-language-server, with typescript-language-server | `npm install -g @vue/language-server` |
 | C, C++ | clangd | `winget install LLVM.LLVM`, `brew install llvm` |
 | Kotlin | kotlin-lsp (JetBrains) | `brew install JetBrains/utils/kotlin-lsp`, or [its releases](https://github.com/Kotlin/kotlin-lsp) |
-| Swift | sourcekit-lsp | comes with the [Swift toolchain](https://www.swift.org/install/) |
+| Swift | sourcekit-lsp | comes with the [Swift toolchain](https://www.swift.org/install/); on macOS an Xcode or XcodeGen project, or loose files, gets an index tocapu builds with `swiftc` |
+| PHP | Intelephense | `npm install -g intelephense` (the free version offers no rename; `rename` is built from its references, and a renamed class, interface, trait or enum takes its file with it) |
+| Dart | the Dart analysis server (`dart language-server`) | comes with the [Flutter or Dart SDK](https://dart.dev/get-dart) |
+| Bash | bash-language-server | `npm install -g bash-language-server` (diagnostics need [shellcheck](https://github.com/koalaman/shellcheck); a `source "$(dirname "$0")/…"` is not followed) |
 
 `tocapu doctor` shows which ones it found. A server somewhere else is named in `~/.tocapu/config`
-(`clangd = …`, `kotlin_server = …`, `sourcekit_lsp = …`, `vue_server = …`, `typescript_server = …`).
+(`clangd = …`, `kotlin_server = …`, `sourcekit_lsp = …`, `vue_server = …`, `typescript_server = …`,
+`php_server = …`, the npm package folder, `dart_server = …`, the `dart` executable,
+`bash_server = …`, the npm package folder).
 
 Opening a project with a language server runs some of its code, as opening it in an editor does: build
 scripts and procedural macros (Rust), the build import (Kotlin, Swift). `rust.run_build_code = false` in the
 config turns off build scripts, macros and `cargo check`; `cargo` itself still runs, and a program that the
 project names in `.cargo/config.toml` (`rustc-wrapper`) with it.
 
-Three things a project brings are not run unless the config says so, for all projects:
+Five things a project brings are not run unless the config says so, for all projects:
 
 | Line in the config | Allows |
 |---|---|
 | `typescript.use_project = true` | the project's own TypeScript, and the Vue plugins its `tsconfig.json` names (`vueCompilerOptions.plugins`); without it their types are missing |
 | `python.use_project = true` | the `python` of the project's `.venv`; without it tocapu reads the environment's files, and its libraries are found all the same |
 | `rust.use_project_toolchain = true` | a toolchain inside the project that `rust-toolchain.toml` names by `path`; without it Rust calls there are refused |
+| `dart.use_project_plugins = true` | the plugins the project's `analysis_options.yaml` names (`plugins:`, or the legacy `analyzer: plugins:`, directly or through `include:`), which the Dart analysis server runs, after fetching them from pub.dev or git when they are not paths; without it a project that names one, or whose options files tocapu cannot read in full, is refused, as the server has no way to analyse without its plugins (a Flutter project with `custom_lint` needs the line) |
+
+Swift and C bring files that tell the language server how to compile, and these can name programs and
+libraries to run. They are kept from it unless the config says so, for all projects:
+
+| Line in the config | Allows |
+|---|---|
+| `swift.use_project_flags = true` | the compiler flags of a Swift project (`compile_commands.json`, `compile_flags.txt`, in a folder or its `build/`) and the settings in `.sourcekit-lsp/config.json`; without it Swift calls in a project that has them are refused (settings that run nothing, such as `backgroundIndexing`, are fine) |
+| `swift.use_build_server = true` | the build server a Swift project names (`buildServer.json`, `.bsp/*.json`); without it Swift calls there are refused |
+| `cpp.use_project_tools = true` | programs and libraries that the flags of a C or C++ project name; without it clangd reads the flags as always, but can start no program, and on macOS loads only libraries installed on the system. A script in place of clangd that starts other programs needs this line too |
+
+A Swift package is a program itself: `Package.swift` and the flags, macros and plugins it names are run, as
+Rust's build scripts are.
 
 None of this is a sandbox for a repository you do not trust.
 
@@ -114,7 +132,7 @@ the edit suite on one project each: [step9.md](bench/results/2026-12-15-windows/
 | `references` | every use of a symbol across the project, grouped by file |
 | `replace_symbol` | replaces a symbol's whole text, then reports the errors the edit caused |
 | `insert` | inserts code before or after a symbol, above its comments and attributes |
-| `rename` | renames a symbol in every file that uses it |
+| `rename` | renames a symbol in every file that uses it; where the server offers no rename (PHP), from its references, and a class-like whose file carries its name takes the file with it (`Old.php` → `New.php`, all or nothing); after a PHP rename of a method, property or constant, the uses that may be left come first |
 | `diagnostics` | the errors and warnings of a file |
 
 The whole tool list is 4,103 characters, so it costs little in every session.

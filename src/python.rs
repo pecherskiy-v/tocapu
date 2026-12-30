@@ -6,8 +6,12 @@
 //! project without a `.venv` the `python3` of the user's PATH answers, as it would without this; only that
 //! Windows does not get to look for it in the project, its current directory.
 use crate::json::{self, Value};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Names the project's environment, which need not exist.
 pub const ENV: &str = "TOCAPU_PYTHON_ENV";
@@ -215,6 +219,173 @@ fn path_files(folder: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether a folder has a file that a project may have, and a tool folder inside a
+/// repository as well.
+pub fn has_requirements(dir: &Path) -> bool {
+    ["setup.py", "setup.cfg", "requirements.txt"]
+        .iter()
+        .any(|m| dir.join(m).is_file())
+}
+
+/// Whether a folder with setup.py, setup.cfg or requirements.txt can be a project of its
+/// own: it has its own environment (`.venv`), or a `src/`, which only a server started in
+/// that folder puts on its search path.
+pub fn own_project(dir: &Path) -> bool {
+    has_requirements(dir) && (dir.join("src").is_dir() || dir.join(".venv/pyvenv.cfg").is_file())
+}
+
+/// Whether a Python file below `outer` imports `inner`, a folder below it, by its path from
+/// `outer` (`from lib.core import x` for `lib/`). Then a server started in `inner` would not
+/// see that use. An import counts only if what it names is there: `import lib.core` in a
+/// project `lib/` with `lib/src/lib/core.py` means the installed package.
+///
+/// Asked with every call, so the answer is kept: a file found is looked at again, and that
+/// there is none holds for 20 times as long as the search took.
+pub fn imported_from(outer: &Path, inner: &Path) -> bool {
+    type Known = HashMap<(PathBuf, PathBuf), (Instant, Duration, Option<PathBuf>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let key = (outer.to_path_buf(), inner.to_path_buf());
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let before = known().as_ref().and_then(|k| k.get(&key).cloned());
+    match before {
+        Some((_, _, Some(file))) if imports_folder(outer, inner, &file) => return true,
+        Some((at, took, None)) if at.elapsed() < took * 20 => return false,
+        _ => {}
+    }
+    let start = Instant::now();
+    let found = importer(outer, inner);
+    let answer = found.is_some();
+    known()
+        .get_or_insert_default()
+        .insert(key, (Instant::now(), start.elapsed(), found));
+    answer
+}
+
+/// The first file found that imports `inner`; none is found after `SEARCH`.
+fn importer(outer: &Path, inner: &Path) -> Option<PathBuf> {
+    const SEARCH: Duration = Duration::from_secs(20);
+    let end = Instant::now() + SEARCH;
+    let mut folders = vec![outer.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if Instant::now() >= end {
+                return None;
+            }
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !crate::tools::skipped_dir(&path) {
+                    folders.push(path);
+                }
+            } else if kind.is_file()
+                && path.extension().is_some_and(|e| e == "py" || e == "pyi")
+                && imports_folder(outer, inner, &path)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn imports_folder(outer: &Path, inner: &Path, file: &Path) -> bool {
+    let Some(folder) = inner
+        .strip_prefix(outer)
+        .ok()
+        .and_then(|p| p.to_str())
+        .map(|p| p.replace(['/', '\\'], "."))
+        .filter(|p| !p.is_empty())
+    else {
+        return false;
+    };
+    let Ok(text) = crate::tools::project_text(outer, file) else {
+        return false;
+    };
+    let last = folder.rsplit('.').next().unwrap_or(&folder);
+    text.contains(last)
+        && imports(&text).iter().any(|(module, name)| {
+            let whole = match name {
+                Some(name) => format!("{module}.{name}"),
+                None => module.to_string(),
+            };
+            if whole == folder {
+                return name.is_some() || inner.join("__init__.py").is_file();
+            }
+            let there = |module: &str| {
+                module.strip_prefix(&folder).is_some_and(|rest| {
+                    rest.strip_prefix('.').is_some_and(|rest| {
+                        let path = inner.join(rest.replace('.', "/"));
+                        path.is_dir()
+                            || ["py", "pyi"].iter().any(|e| {
+                                let mut file = path.clone().into_os_string();
+                                file.push(format!(".{e}"));
+                                Path::new(&file).is_file()
+                            })
+                    })
+                })
+            };
+            there(&whole)
+                || there(module)
+                || **module == *folder && inner.join("__init__.py").is_file()
+        })
+}
+
+/// The absolute imports of a Python text: a module, and for `from module import name` the
+/// name. Read by lines; what stands in a string that looks like an import counts too.
+fn imports(text: &str) -> Vec<(Rc<str>, Option<String>)> {
+    let mut out = Vec::new();
+    let mut lines = text.lines();
+    let word = |text: &str| {
+        let text = text.trim().trim_matches(['(', ')', '\\']).trim();
+        text.split_whitespace().next().unwrap_or("").to_owned()
+    };
+    let code = |line: &str| line.split('#').next().unwrap_or("").to_owned();
+    while let Some(line) = lines.next() {
+        // `import a; import b` and `if x: import a` are rare and not worth a parser.
+        let line = code(line.trim_start());
+        if let Some(rest) = line.strip_prefix("import ") {
+            out.extend(rest.split(',').map(|m| (word(m).into(), None)));
+        } else if let Some((module, names)) = line
+            .strip_prefix("from ")
+            .and_then(|rest| rest.split_once(" import"))
+        {
+            let module = module.trim();
+            // Relative, or longer than a path can be.
+            if module.starts_with('.') || module.len() > 4096 {
+                continue;
+            }
+            let module: Rc<str> = module.into();
+            let mut names = names.to_owned();
+            let goes_on = |line: &str| line.trim_end().ends_with('\\');
+            let mut open = names.trim_start().starts_with('(') && !names.contains(')');
+            let mut joined = goes_on(&names);
+            // Only the line that is added is looked at: a list may have any number of them.
+            while open || joined {
+                let Some(next) = lines.next() else {
+                    break;
+                };
+                let next = code(next);
+                if joined {
+                    names.truncate(names.trim_end().trim_end_matches('\\').len());
+                }
+                names.push(' ');
+                names.push_str(&next);
+                open &= !next.contains(')');
+                joined = goes_on(&next);
+            }
+            out.extend(
+                names
+                    .split(',')
+                    .map(|n| (module.clone(), Some(word(n))))
+                    .filter(|(_, n)| n.as_ref().is_some_and(|n| !n.is_empty())),
+            );
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +478,27 @@ mod tests {
             assert_eq!(path.as_str(), Some(&*right.to_string_lossy()));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_import_lists_are_read_in_one_go() {
+        let names = |text: &str| -> Vec<String> {
+            imports(text)
+                .into_iter()
+                .map(|(module, name)| format!("{module}:{}", name.unwrap_or_default()))
+                .collect()
+        };
+        assert_eq!(
+            names(
+                "from a.b import (x, # one\n  y as z,\n\n  w)\nfrom c import d, \\\n  e\nimport f\n"
+            ),
+            ["a.b:x", "a.b:y", "a.b:w", "c:d", "c:e", "f:"]
+        );
+        let mut text = format!("from {} import (\n", "m".repeat(4000));
+        text.push_str(&"a,\n".repeat(300_000));
+        let start = Instant::now();
+        assert_eq!(imports(&text).len(), 300_000);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(imports(&format!("from {} import x\n", "m".repeat(5000))).is_empty());
     }
 }

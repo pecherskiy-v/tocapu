@@ -1,7 +1,7 @@
 use crate::{
     json::Value,
     lang::Lang,
-    lsp::{Client, Error},
+    lsp::{Client, Error, State},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -13,37 +13,101 @@ use std::time::{Duration, Instant};
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+/// The path as the file system resolves it (through links, `.` and `..`), on Windows without
+/// the `\\?\` of a verbatim path and of `\\?\UNC\`, which `Path::starts_with` would not take
+/// for the plain form of the same path.
 pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let p = path.canonicalize()?;
     #[cfg(windows)]
-    {
-        let text = p.to_string_lossy();
-        if let Some(s) = text.strip_prefix(r"\\?\UNC\") {
-            return Ok(PathBuf::from(format!(r"\\{s}")));
-        }
-        if let Some(s) = text.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(s));
-        }
-    }
+    let p = PathBuf::from(windows_text(&p.to_string_lossy()));
     Ok(p)
 }
-fn contains(root: &Path, file: &Path) -> bool {
+/// Whether `file` is `root` or below it, both canonicalized: by whole components, so that
+/// `D:\ab` is not below `D:\a`, a file of another drive is not below the root, and a root
+/// that ends in a separator (a drive root, `D:\`) is the root of what lies below it.
+pub(crate) fn contains(root: &Path, file: &Path) -> bool {
     #[cfg(windows)]
     {
-        let r = root.to_string_lossy().to_lowercase();
-        let f = file.to_string_lossy().to_lowercase();
-        f == r
-            || f.strip_prefix(&r)
-                .is_some_and(|s| s.starts_with(['\\', '/']))
+        windows_contains(&root.to_string_lossy(), &file.to_string_lossy())
     }
     #[cfg(not(windows))]
     file.starts_with(root)
 }
+/// A Windows path as text for comparing one with another: `\` and `/` alike, the `\\?\` of
+/// a verbatim path and the `\\?\UNC\` of a verbatim network path taken off (as `canonical`
+/// takes them off), so that `\\?\D:\a`, `D:\a` and `d:/a` are the same path. The case stays.
+#[cfg(any(windows, test))]
+fn windows_text(path: &str) -> String {
+    let text = path.replace('/', "\\");
+    if text
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return format!(r"\\{}", &text[8..]);
+    }
+    if text
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\"))
+    {
+        return text[4..].to_owned();
+    }
+    text
+}
+/// The components of an absolute Windows path as text, compared without regard to case (the
+/// file system's rule): `D:\a\b` is `["d:", "a", "b"]`, the drive root `D:\` is `["d:"]`,
+/// and the share of a network path is one component, `\\server\share\a` is
+/// `["\\server\\share", "a"]`; `\a`, without a drive, is `["\\", "a"]`. `None` for a path that is not absolute and resolved (a
+/// relative one, `D:` alone, a `.` or `..` in it), which is not compared.
+#[cfg(any(windows, test))]
+fn windows_parts(path: &str) -> Option<Vec<String>> {
+    let text = windows_text(path).to_lowercase();
+    if text.starts_with(r"\\.\") {
+        return None;
+    }
+    let (root, rest) = if let Some(after) = text.strip_prefix(r"\\") {
+        let mut names = after.splitn(3, '\\');
+        let server = names.next()?;
+        let share = names.next()?;
+        if server.is_empty() || share.is_empty() {
+            return None;
+        }
+        (
+            format!(r"\\{server}\{share}"),
+            names.next().unwrap_or("").to_owned(),
+        )
+    } else if let Some(rest) = text.strip_prefix('\\') {
+        // Below the root of the current drive, whichever it is: a root of its own.
+        ("\\".to_owned(), rest.to_owned())
+    } else {
+        let (drive, rest) = text.split_once(':')?;
+        if drive.len() != 1 || !drive.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        (format!("{drive}:"), rest.strip_prefix('\\')?.to_owned())
+    };
+    let mut parts = vec![root];
+    for part in rest.split('\\') {
+        match part {
+            "" => {}
+            "." | ".." => return None,
+            other => parts.push(other.to_owned()),
+        }
+    }
+    Some(parts)
+}
+/// `file` is `root` or below it, both as Windows paths are written (verbatim or plain).
+#[cfg(any(windows, test))]
+fn windows_contains(root: &str, file: &str) -> bool {
+    let (Some(root), Some(file)) = (windows_parts(root), windows_parts(file)) else {
+        return false;
+    };
+    root.len() <= file.len() && root.iter().zip(&file).all(|(a, b)| a == b)
+}
 fn relative(root: &Path, file: &Path) -> String {
     #[cfg(windows)]
     {
-        let r = root.to_string_lossy();
-        let f = file.to_string_lossy();
+        let r = windows_text(&root.to_string_lossy());
+        let f = windows_text(&file.to_string_lossy());
         f.get(r.len()..)
             .unwrap_or("")
             .trim_start_matches(['\\', '/'])
@@ -55,13 +119,10 @@ fn relative(root: &Path, file: &Path) -> String {
         .to_string_lossy()
         .replace('\\', "/")
 }
-fn inside_root(root: &Path, file: &Path) -> Option<String> {
+pub(crate) fn inside_root(root: &Path, file: &Path) -> Option<String> {
     #[cfg(windows)]
     {
-        let normalize = |p: &Path| {
-            let s = p.to_string_lossy().replace('/', "\\");
-            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
-        };
+        let normalize = |p: &Path| windows_text(&p.to_string_lossy());
         let root = normalize(root);
         let file = normalize(file);
         let r: Vec<_> = root.split('\\').filter(|s| !s.is_empty()).collect();
@@ -95,6 +156,45 @@ fn inside_root(root: &Path, file: &Path) -> Option<String> {
                 .replace('\\', "/"),
         )
     }
+}
+/// The most that is read of a file of the project for tocapu's own purposes (a scan for a
+/// name, a change to tell a server, a project file): a source file is far below it, a
+/// data file of several GB named like one is not.
+pub(crate) const READ_LIMIT: u64 = 8_000_000;
+/// The text of a file of the project that tocapu reads for itself: a regular file (no
+/// link, which can lead out of the project or to a device that never ends), below `root`
+/// once both are canonicalized, at most `READ_LIMIT` bytes, UTF-8. `Err` says what rule
+/// it breaks; nothing is read then.
+pub(crate) fn project_text(root: &Path, path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let refuse = |what: String| format!("{} {what}; nothing was read", path.display());
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| refuse(format!("cannot be read ({e})")))?;
+    if !meta.file_type().is_file() {
+        return Err(refuse("is not a regular file".to_owned()));
+    }
+    if meta.len() > READ_LIMIT {
+        return Err(refuse("is larger than 8 MB".to_owned()));
+    }
+    let file = canonical(path).map_err(|e| refuse(format!("cannot be found ({e})")))?;
+    let root = canonical(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !contains(&root, &file) {
+        return Err(refuse(format!(
+            "is outside the project root {}",
+            root.display()
+        )));
+    }
+    // `take`: a file that grew since `symlink_metadata` is cut off, and refused below.
+    let mut text = String::new();
+    std::fs::File::open(&file)
+        .map_err(|e| refuse(format!("cannot be read ({e})")))?
+        .take(READ_LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| refuse(format!("cannot be read ({e})")))?;
+    if text.len() as u64 > READ_LIMIT {
+        return Err(refuse("is larger than 8 MB".to_owned()));
+    }
+    Ok(text)
 }
 pub fn session_root(project: Option<PathBuf>) -> Result<PathBuf, String> {
     let path = project
@@ -146,6 +246,10 @@ fn checked_entry(root: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(file)
 }
 pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, bool) {
+    if language == Lang::Swift && cfg!(target_os = "macos") {
+        // An Xcode project or loose files is a project too: tocapu indexes it (src/swift.rs).
+        return (crate::swift::root(file, session), false);
+    }
     let mut dir = if file.is_dir() {
         file
     } else {
@@ -153,6 +257,8 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     };
     let mut nearest = None;
     let mut workspace = None;
+    // Python: the outermost folder with any project file at all.
+    let mut widest: Option<PathBuf> = None;
     let git_above = dir
         .ancestors()
         .take_while(|p| p.starts_with(session))
@@ -161,7 +267,12 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     let stop = git_above.as_deref().unwrap_or(session);
     loop {
         let markers = language.markers();
-        if markers.iter().any(|m| dir.join(m).is_file()) {
+        if language == Lang::Python && crate::python::has_requirements(dir) {
+            widest = Some(dir.to_path_buf());
+        }
+        if markers.iter().any(|m| dir.join(m).is_file())
+            || language == Lang::Python && crate::python::own_project(dir)
+        {
             if nearest.is_none() {
                 nearest = Some(dir.to_path_buf());
             }
@@ -187,8 +298,25 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
             None => break,
         }
     }
-    let found = workspace.or(nearest);
-    let missing = found.is_none();
+    let mut found = workspace.or(nearest);
+    // pyproject.toml and pyrightconfig.json bound a Python root, setup.py and requirements.txt
+    // only with an environment or a `src/` of their own: a tool folder inside
+    // a repository that has setup.py or requirements.txt is imported as a package from the
+    // repository root (`tools.audio`), and a server started in it would never see
+    // the tests beside it. With neither, the git root (the `stop` directory) is the root.
+    // It is too where the folder found is only one of those with such a file and the code
+    // around it imports it by its path from there (`lib.core`): a file says what a folder
+    // may be, an import what it is.
+    if let (Some(inner), Some(widest)) = (&found, &widest)
+        && inner.starts_with(widest)
+        && inner != dir
+        && crate::python::imported_from(dir, inner)
+    {
+        found = Some(dir.to_path_buf());
+    }
+    // A language without project files (shell scripts) has its root there too; nothing is
+    // missing then.
+    let missing = found.is_none() && !language.markers().is_empty();
     (found.unwrap_or_else(|| dir.to_path_buf()), missing)
 }
 
@@ -200,6 +328,26 @@ fn starting_message(language: Lang, elapsed: Duration) -> String {
     )
 }
 type ServerKey = (PathBuf, Lang);
+/// What a rename is to write, and what its answer says beyond the edit itself.
+struct Renamed {
+    files: Vec<RenameFile>,
+    notes: Vec<String>,
+    /// PHP: the file of a class-like whose stem is the old name, renamed with it (§3.7
+    /// step 8).
+    moved: Option<FileMove>,
+    /// PHP: the kind of a renamed method, property or constant (`kind`'s name), whose
+    /// uses the scan for the old name looks for.
+    member: Option<String>,
+    /// The selection range of the renamed name in the declaring file, before the rename.
+    selection: Option<crate::edit::Range>,
+}
+/// The file of a renamed class-like, which carried the old name: renamed with it.
+struct FileMove {
+    from: PathBuf,
+    to: PathBuf,
+    from_rel: String,
+    to_rel: String,
+}
 /// What the log says of a server that is given up.
 fn lost_event(client: &Client) -> &'static str {
     if client.stuck() {
@@ -226,6 +374,32 @@ fn clangd_notice(language: Lang, root: &Path) -> Option<&'static str> {
         .any(|p| root.join(p).is_file()))
     .then_some("clangd: no compile_commands.json; only open files are searched")
 }
+/// bash-language-server follows `source` only with a plain path; the files it said it could
+/// not follow are named, since the files they source are not linked to this search.
+fn bash_gaps(language: Lang, client: &Client, root: &Path) -> Option<String> {
+    if language != Lang::Bash {
+        return None;
+    }
+    let mut gaps: Vec<String> = lock(&client.state)
+        .source_gaps
+        .iter()
+        .map(|p| relative(root, p))
+        .collect();
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort();
+    let more = gaps.len().saturating_sub(3);
+    let shown = gaps.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "bash-language-server does not follow a `source` with a computed path ({shown}{more}), so uses in what they source are missing here"
+    ))
+}
 struct ServerEntry {
     client: Option<Arc<Client>>,
     starting: Option<Arc<Starting>>,
@@ -235,6 +409,8 @@ struct ServerEntry {
 struct Starting {
     at: Instant,
     error: Mutex<Option<Error>>,
+    /// Set when the start is no longer wanted: it ends the Swift index build it may be in.
+    cancel: Arc<AtomicBool>,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Recovery {
@@ -356,9 +532,29 @@ impl Shared {
             );
         }
     }
+    /// Ends the swiftc runs of the Swift indexes, and with them the calls that wait for one:
+    /// a first index takes longer than a stop should.
+    pub fn stop_indexing(&self) {
+        for (key, entry) in lock(&self.servers).iter() {
+            if key.1 != Lang::Swift {
+                continue;
+            }
+            if let Some(start) = &entry.starting {
+                start.cancel.store(true, Ordering::SeqCst);
+            }
+            if let Some(client) = &entry.client {
+                client.stop_indexing();
+            }
+        }
+    }
     pub fn stop(&self) {
         let mut map = lock(&self.servers);
         self.stopping.store(true, Ordering::SeqCst);
+        for entry in map.values() {
+            if let Some(start) = &entry.starting {
+                start.cancel.store(true, Ordering::SeqCst);
+            }
+        }
         let entries: Vec<_> = map.drain().map(|(_, entry)| entry).collect();
         drop(map);
         for entry in entries {
@@ -374,6 +570,17 @@ impl Shared {
         self.stop();
         self.stopping.store(false, Ordering::SeqCst);
         crate::daemon::log(&self.home, "daemon.log", "restart");
+    }
+    /// Stops one server so that the next call starts it again; not a failure. Only
+    /// bash-language-server needs it (Client::outside_changes).
+    fn restart_one(&self, key: &ServerKey) {
+        let client = lock(&self.servers)
+            .get_mut(key)
+            .and_then(|entry| entry.client.take());
+        if let Some(client) = client {
+            self.event("restarted", key);
+            client.stop();
+        }
     }
     pub fn housekeep(&self, idle: Duration, all: bool) {
         let mut map = lock(&self.servers);
@@ -395,6 +602,13 @@ impl Shared {
                     stopped.push(e.client.take().unwrap());
                     self.event("stopped idle", key);
                 }
+            }
+        }
+        for e in map.values() {
+            if let Some(start) = &e.starting
+                && (all || now.duration_since(e.last_call) >= idle)
+            {
+                start.cancel.store(true, Ordering::SeqCst);
             }
         }
         map.retain(|_, e| {
@@ -445,9 +659,39 @@ impl Tools {
             shared,
         }
     }
+    /// The server for a request that spans files (find_symbol over the project,
+    /// references, rename): started, told of the files another program created, changed
+    /// or deleted since the last call (`Client::wait_loaded`), and loaded (§1.5, §3.5).
+    fn cross_file_client(
+        &self,
+        root: &Path,
+        language: Lang,
+        deadline: Instant,
+    ) -> Result<Arc<Client>, String> {
+        let mut client = self
+            .client(root, language, deadline)
+            .map_err(|e| e.to_string())?;
+        client.wait_loaded(deadline)?;
+        if client.restart_pending.load(Ordering::SeqCst) {
+            // bash-language-server keeps a deleted file in its answers; a new start takes
+            // a few hundred milliseconds.
+            self.shared.restart_one(&(root.to_path_buf(), language));
+            client = self
+                .client(root, language, deadline)
+                .map_err(|e| e.to_string())?;
+            client.wait_loaded(deadline)?;
+        }
+        client.refresh_index(deadline)?;
+        Ok(client)
+    }
     fn client(&self, root: &Path, language: Lang, deadline: Instant) -> Result<Arc<Client>, Error> {
         let key = (root.to_path_buf(), language);
         let mut waiting: Option<Arc<Starting>> = None;
+        // Read before the servers are locked: a look at a large project must not hold up the
+        // calls of other languages. A start looks for itself (`lang::locate`).
+        let plugin = (language == Lang::Dart)
+            .then(|| crate::dart::refusal_again(root, &self.shared.home))
+            .flatten();
         loop {
             let now = Instant::now();
             if let Some(start) = &waiting
@@ -492,6 +736,18 @@ impl Tools {
                         Duration::from_millis(20).min(deadline.saturating_duration_since(now)),
                     );
                     continue;
+                }
+                // The project may name a plugin since the start: the server is stopped then.
+                if let Some(why) = &plugin
+                    && e.client.is_some()
+                {
+                    let client = e.client.take();
+                    drop(map);
+                    if let Some(client) = client {
+                        self.shared.event("stopped (a plugin is named)", &key);
+                        client.stop();
+                    }
+                    return Err(Error::Other(why.clone()));
                 }
                 if let Some(c) = &e.client {
                     if c.alive() {
@@ -568,6 +824,7 @@ impl Tools {
             let start = Arc::new(Starting {
                 at: Instant::now(),
                 error: Mutex::new(None),
+                cancel: Arc::new(AtomicBool::new(false)),
             });
             let e = map.entry(key.clone()).or_insert_with(|| ServerEntry {
                 client: None,
@@ -586,14 +843,35 @@ impl Tools {
                 let result = crate::lang::locate(language, &thread_key.0, &session, &shared.home)
                     .map_err(Error::Other)
                     .and_then(|command| {
-                        Client::start(
+                        // Swift without a project file the server reads gets tocapu's own
+                        // index first; the call waits with "is starting" meanwhile. A build
+                        // server of the project is started only with the user's word.
+                        let index = if language == Lang::Swift {
+                            crate::swift::Index::start(
+                                &thread_key.0,
+                                &shared.home,
+                                start.cancel.clone(),
+                            )
+                            .map_err(Error::Other)?
+                        } else {
+                            None
+                        };
+                        if start.cancel.load(Ordering::SeqCst) {
+                            return Err(Error::Stopped);
+                        }
+                        let client = Client::start(
                             &thread_key.0,
                             &shared.home,
                             language,
                             Instant::now() + Duration::from_secs(limit),
                             command,
+                            index,
                             &shared.stopping,
-                        )
+                        )?;
+                        // The units of the build just made are imported in the background;
+                        // the first answers are partial until that is done.
+                        client.settle_new_units(Instant::now() + Duration::from_secs(20));
+                        Ok(client)
                     });
                 if language == Lang::Vue
                     && let Ok(client) = &result
@@ -641,7 +919,10 @@ impl Tools {
                         shared.event("server started", &thread_key);
                     }
                     Err(error) => {
-                        if shared.managed && matches!(error, Error::Stopped) {
+                        if shared.managed
+                            && matches!(error, Error::Stopped)
+                            && !start.cancel.load(Ordering::SeqCst)
+                        {
                             entry.failures.push(Instant::now());
                             shared.event("crashed", &thread_key);
                             if matches!(recovery(&entry.failures, Instant::now()), Recovery::Broken)
@@ -759,6 +1040,8 @@ impl Tools {
             let mut trees = BTreeMap::new();
             let mut notices = Vec::new();
             let mut limited = false;
+            let mut answered = false;
+            let mut refused = Vec::new();
             for language in Lang::ALL {
                 if scan_sources(&file, language).is_empty() {
                     continue;
@@ -767,7 +1050,10 @@ impl Tools {
                 if let Some(notice) = clangd_notice(language, &server) {
                     notices.push(notice.to_owned());
                 }
-                if missing {
+                // pyright searches the folder it was started in without a config file (a
+                // repository without pyproject.toml, measured), so Python is searched; a
+                // server of any other language answers nothing without its project file.
+                if missing && language != Lang::Python {
                     // Otherwise the search answers "0 matches" as if these files held nothing.
                     notices.push(format!(
                         "{} files have no project file above them ({}), so they were not searched by name; give path to read one file's symbols",
@@ -776,11 +1062,11 @@ impl Tools {
                     ));
                     continue;
                 }
-                let client = match self.client(&server, language, deadline) {
+                // A file another program created, changed or deleted since the server
+                // started is announced here, before the search (§3.5).
+                let client = match self.cross_file_client(&server, language, deadline) {
                     Ok(c) => c,
-                    Err(Error::Other(message))
-                        if message.contains(" was not found. Install it with:") =>
-                    {
+                    Err(message) if message.contains(" was not found. Install it with:") => {
                         notices.push(format!(
                             "{} was not found: {} files were not searched",
                             language.display(),
@@ -788,9 +1074,19 @@ impl Tools {
                         ));
                         continue;
                     }
-                    Err(e) => return Err(e.to_string()),
+                    // One language that cannot answer does not take the others with it; one
+                    // that is still starting is asked again.
+                    Err(e) if e.contains("call again") => return Err(e),
+                    Err(e) => {
+                        refused.push(e.clone());
+                        notices.push(format!(
+                            "{} files were not searched: {e}",
+                            files_word(language)
+                        ));
+                        continue;
+                    }
                 };
-                client.wait_loaded(deadline)?;
+                answered = true;
                 // Without a project model the workspace search answers nothing; a file's own
                 // symbols still come from its outline, so the agent is pointed at `path`.
                 if let Some(problem) = client.model_problem() {
@@ -851,6 +1147,7 @@ impl Tools {
                     if Instant::now() >= deadline {
                         return Err(Error::Timeout.to_string());
                     }
+                    let mut loading = None;
                     let entry = canonical(&path)
                         .ok()
                         .filter(|p| contains(root, p) && contains(&file, p))
@@ -858,12 +1155,25 @@ impl Tools {
                             let text = std::fs::read_to_string(&actual).ok()?;
                             self.open_symbols(&server, language, &actual, &text, deadline)
                                 .ok()?;
-                            let tree = client.symbols(&actual, deadline).ok()?;
+                            let tree = client
+                                .symbols(&actual, deadline)
+                                .map_err(|e| {
+                                    if let Error::Loading(message) = e {
+                                        loading = Some(message);
+                                    }
+                                })
+                                .ok()?;
                             tree.as_array()?;
                             Some((normalize_symbols(tree, language), text, encoding.clone()))
                         });
+                    if let Some(message) = loading {
+                        return Err(message);
+                    }
                     trees.insert(path, entry);
                 }
+            }
+            if !answered && let Some(why) = refused.into_iter().next() {
+                return Err(why);
             }
             let (mut output, bodies) =
                 format_directory_trees(root, &trees, name, substring, filter, max, body, limited);
@@ -912,6 +1222,8 @@ impl Tools {
             .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
+        client.refresh_database();
+        let sent_at = Instant::now();
         let before_sync = push_count(&client, &file);
         let changed = client.sync_open().map_err(|e| e.to_string())?;
         let sent_sync = changed.iter().any(|p| p == &file);
@@ -921,6 +1233,30 @@ impl Tools {
         // sync_open can be published before the counter is read, so that send uses the earlier value.
         let before = if sent_sync { before_sync } else { before_open };
         let text_sent = sent_sync || sent_open;
+        // Intelephense diagnoses at once when told of a save (§3.5): one is told of when the
+        // text was sent or no current diagnosis of the file's text is held.
+        let text_sent = if language == Lang::Php {
+            intelephense_edit(&client, &file, text_sent, deadline)
+        } else {
+            text_sent
+        };
+        if language == Lang::Dart {
+            // The analysis server publishes only files whose diagnostics changed, so no push
+            // is not "not ready": an analysis run that ended after the text was sent is the answer.
+            if text_sent && !analysis_ended_since(&client, sent_at, deadline) {
+                return Err(diagnostics_not_ready(language.display()));
+            }
+            let (_, stored) = push_snapshot(&client, &file);
+            return Ok(format_diagnostics(
+                &relative(root, &file),
+                &text,
+                &lock(&client.encoding),
+                &[],
+                &stored,
+                errors_only,
+                language.display(),
+            ));
+        }
         let result = if language == Lang::Vue {
             Err(Error::Rpc(-32601, "not supported".into()))
         } else {
@@ -969,6 +1305,15 @@ impl Tools {
             pushed_or_pulled(text_sent, before, &result, &client, &file, deadline)
                 .map_err(|()| diagnostics_not_ready(language.display()))?;
         let encoding = lock(&client.encoding).clone();
+        // "No errors" would read as a clean bill of health from a linter that never ran.
+        let label = if language == Lang::Bash && lock(&client.state).shellcheck_missing {
+            format!(
+                "{}; shellcheck was not found, so nothing was linted",
+                language.display()
+            )
+        } else {
+            language.display().to_owned()
+        };
         Ok(format_diagnostics(
             &relative(root, &file),
             &text,
@@ -976,7 +1321,7 @@ impl Tools {
             &pulled,
             &pushed,
             errors_only,
-            language.display(),
+            &label,
         ))
     }
     pub fn references(&self, args: Option<&Value>) -> Result<String, String> {
@@ -1016,18 +1361,28 @@ impl Tools {
             &encoding,
         );
         let selected = select_candidate(&found, name, raw, line)?;
-        let client = self
-            .client(&server, semantic(language), deadline)
-            .map_err(|e| e.to_string())?;
-        client.wait_loaded(deadline)?;
+        // A file another program created, changed or deleted since the last call is
+        // announced here, before the server is asked for uses (§3.5).
+        let client = self.cross_file_client(&server, semantic(language), deadline)?;
         if let Some(problem) = client.model_problem() {
             return Err(problem);
         }
         client.sync_open().map_err(|e| e.to_string())?;
         let current = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
         client.open(&file, &current).map_err(|e| e.to_string())?;
+        // Intelephense leaves the `use Ns\Name;` lines out of an answer without the
+        // declaration (measured: 1 of 3 files), so for PHP the declaration is asked for
+        // too and taken out below.
+        let declaration = (language == Lang::Php)
+            .then(|| selected.span.as_ref().map(|span| span.selection))
+            .flatten();
         let result = client
-            .references(&file, selected.position.clone(), deadline)
+            .references(
+                &file,
+                selected.position.clone(),
+                deadline,
+                declaration.is_some(),
+            )
             .map_err(|e| e.to_string())?;
         let mut inside: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         let mut outside = BTreeSet::new();
@@ -1051,6 +1406,10 @@ impl Tools {
                 }
                 continue;
             };
+            // The declaration itself is not a reference.
+            if declaration.is_some_and(|selection| is_declaration(location, &file, selection)) {
+                continue;
+            }
             let line = number(
                 location
                     .get("range")
@@ -1075,7 +1434,7 @@ impl Tools {
                 let (ref_root, _) = server_root(&absolute, root, language);
                 self.open_symbols(&ref_root, language, &absolute, &text, deadline)
                     .ok()
-                    .and_then(|c| c.symbols(&absolute, deadline).ok())
+                    .and_then(|c| c.symbols_now(&absolute, deadline).ok())
                     .map(|t| normalize_symbols(t, language))
                     .unwrap_or(Value::Null)
             } else {
@@ -1101,9 +1460,13 @@ impl Tools {
             first_outside.as_deref(),
             max,
         );
-        if let Some(notice) = clangd_notice(language, &server) {
+        let gaps = bash_gaps(language, &client, root);
+        for notice in [clangd_notice(language, &server).map(str::to_owned), gaps]
+            .into_iter()
+            .flatten()
+        {
             output.push('\n');
-            output.push_str(notice);
+            output.push_str(&notice);
         }
         Ok(output)
     }
@@ -1133,6 +1496,16 @@ impl Tools {
         let (_, text) = crate::edit::read_source(&file)?;
         let (server, _) = server_root(&file, root, language);
         let symbol_client = self.open_symbols(&server, language, &file, &text, deadline)?;
+        let rename_provider = symbol_client
+            .rename_provider
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // PHP is the one language with a rename of its own below (§3.7).
+        if !rename_provider && language != Lang::Php {
+            return Err(format!(
+                "not renamed: {} offers no rename; nothing was changed",
+                language.display()
+            ));
+        }
         let tree = normalize_symbols(
             symbol_client
                 .symbols(&file, deadline)
@@ -1152,10 +1525,12 @@ impl Tools {
             &encoding,
         );
         let selected = select_candidate(&found, name, raw, line)?;
+        // A file another program created, changed or deleted since the last call is
+        // announced here, and the server must see the units of files changed since the
+        // last call, before it computes the edit (§3.5).
         let client = self
-            .client(&server, semantic(language), deadline)
-            .map_err(|e| e.to_string())?;
-        client.wait_loaded(deadline)?;
+            .cross_file_client(&server, semantic(language), deadline)
+            .map_err(|e| format!("not renamed: {e}"))?;
         if let Some(problem) = client.model_problem() {
             return Err(format!("not renamed: {problem}"));
         }
@@ -1172,12 +1547,79 @@ impl Tools {
         if old_name.is_empty() {
             return Err("not renamed: empty selection".into());
         }
+        // Intelephense selects `$name`; a new name given without its `$` would not be a variable.
+        let new_name =
+            if language == Lang::Php && old_name.starts_with('$') && !new_name.starts_with('$') {
+                format!("${new_name}")
+            } else {
+                new_name.to_owned()
+            };
+        let renamed = if rename_provider {
+            Renamed {
+                files: self.rename_by_server(
+                    root,
+                    &client,
+                    language,
+                    &file,
+                    &selected.position,
+                    old_name,
+                    &new_name,
+                    &encoding,
+                    deadline,
+                )?,
+                notes: Vec::new(),
+                moved: None,
+                member: None,
+                selection: None,
+            }
+        } else {
+            // The free Intelephense renames nothing itself: one edit per reference (§3.7).
+            self.rename_by_references(
+                root,
+                &client,
+                language,
+                &file,
+                tree.as_array().unwrap_or(&[]),
+                selected,
+                old_name,
+                &new_name,
+                &encoding,
+                deadline,
+            )?
+        };
+        self.commit_rename(
+            root,
+            &server,
+            language,
+            &client,
+            renamed,
+            &selected.path,
+            &new_name,
+            &file,
+            deadline,
+            old_name,
+        )
+    }
+    /// §3.7 steps 2 to 5 with a server that renames: prepare, ask, check the whole edit.
+    #[allow(clippy::too_many_arguments)]
+    fn rename_by_server(
+        &self,
+        root: &Path,
+        client: &Arc<Client>,
+        language: Lang,
+        file: &Path,
+        position: &Value,
+        old_name: &str,
+        new_name: &str,
+        encoding: &str,
+        deadline: Instant,
+    ) -> Result<Vec<RenameFile>, String> {
         let params = crate::lsp::obj(vec![
             (
                 "textDocument",
-                crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&file)))]),
+                crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(file)))]),
             ),
-            ("position", selected.position.clone()),
+            ("position", position.clone()),
         ]);
         match if language == Lang::Kotlin {
             Ok(Value::Bool(true))
@@ -1185,7 +1627,14 @@ impl Tools {
             client.rename_request("textDocument/prepareRename", params.clone(), deadline)
         } {
             Ok(Value::Null) => {
-                return Err("not renamed: the language server refuses to rename this".into());
+                // bash-language-server refuses what it found no use of: a function that only
+                // files with a computed `source` call, for instance.
+                let why = bash_gaps(language, client, root)
+                    .map(|g| format!(" ({g})"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "not renamed: the language server refuses to rename this{why}"
+                ));
             }
             Err(Error::Rpc(-32601, _)) | Ok(_) => {}
             Err(Error::Rpc(_, message)) => return Err(format!("not renamed: {message}")),
@@ -1202,10 +1651,10 @@ impl Tools {
             let result = client
                 .rename_request("textDocument/rename", rename_params.clone(), deadline)
                 .map_err(|e| format!("not renamed: {e}"))?;
-            let files = rename_files(root, &client, &result, &encoding)?;
+            let files = rename_files(root, client, &result, encoding, None)?;
             let mismatch = files.iter().find_map(|f| {
                 f.edits.iter().find_map(|e| {
-                    let (a, b) = crate::edit::range_bytes(&f.text, e.range, &encoding).ok()?;
+                    let (a, b) = crate::edit::range_bytes(&f.text, e.range, encoding).ok()?;
                     let actual = &f.text[a..b];
                     // kotlin-lsp sends the smallest difference ("ing" → ""), not the whole name.
                     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -1242,61 +1691,375 @@ impl Tools {
                 break files;
             }
         };
-        let mut before = Vec::new();
-        for f in files.iter().take(20) {
-            let pushes = push_count(&client, &f.file);
-            let sent = client
-                .open(&f.file, &f.text)
-                .map_err(|e| format!("not renamed: {e}"))?;
-            before.push(current_diagnostics(
-                &client, &f.file, language, sent, pushes, deadline,
+        Ok(files)
+    }
+    /// PHP with a server that offers no rename (§3.7): one edit per reference, planned from
+    /// text in `php`, then through the path every rename takes. The notes are added to the
+    /// answer.
+    #[allow(clippy::too_many_arguments)]
+    fn rename_by_references(
+        &self,
+        root: &Path,
+        client: &Arc<Client>,
+        language: Lang,
+        file: &Path,
+        tree: &[Value],
+        selected: &Found,
+        old_name: &str,
+        new_name: &str,
+        encoding: &str,
+        deadline: Instant,
+    ) -> Result<Renamed, String> {
+        let refuse = |why: String| format!("not renamed: {why}; nothing was changed");
+        let variable = matches!(selected.kind, "variable" | "field");
+        let old = old_name.trim_start_matches('$');
+        let new = new_name.trim_start_matches('$');
+        crate::php::check_new_name(new).map_err(&refuse)?;
+        if selected.kind == "method" && crate::php::magic(old) {
+            return Err(refuse(format!(
+                "{old} is a magic method: PHP calls it by that name"
+            )));
+        }
+        if crate::php::same_name(old, new, variable) {
+            return Err(refuse(format!("the new name is the old one, {new}")));
+        }
+        let selection = selected
+            .span
+            .as_ref()
+            .ok_or_else(|| refuse("no selection range".into()))?
+            .selection;
+        if let Some(hit) =
+            self.php_scope_collision(root, client, tree, file, selected, new, variable, deadline)?
+        {
+            return Err(refuse(hit));
+        }
+        // After the index (waited for above): every use, the declaration included.
+        let locations = client
+            .references(file, selected.position.clone(), deadline, true)
+            .map_err(|e| refuse(e.to_string()))?;
+        let locations = locations.as_array().unwrap_or(&[]);
+        let plan = crate::php::plan(
+            locations,
+            root,
+            file,
+            selection,
+            old,
+            new,
+            encoding,
+            // A regular file below the root, at most 8 MB (tools::project_text).
+            |path| project_text(root, path),
+        )
+        .map_err(&refuse)?;
+        let mut notes = Vec::new();
+        if selected.kind == "method" {
+            let mut walk = PhpWalk {
+                root,
+                language,
+                client: client.clone(),
+                encoding,
+                old,
+                marked: php_marked(locations),
+                deadline,
+                classes: 0,
+            };
+            notes.extend(walk.hierarchy(self, file, tree, selected)?);
+        }
+        // Through the path every rename takes: path checks, atomic writes, diagnostics.
+        let mut changes = Vec::new();
+        for (path, edits) in &plan.edits {
+            let list = edits
+                .iter()
+                .map(|e| {
+                    crate::lsp::obj(vec![
+                        ("range", range_value(e.range)),
+                        ("newText", crate::lsp::s(&e.new_text)),
+                    ])
+                })
+                .collect();
+            changes.push((crate::lsp::uri(path), Value::Arr(list)));
+        }
+        let result = Value::Obj(vec![("changes".into(), Value::Obj(changes))]);
+        let files = rename_files(root, client, &result, encoding, Some(&plan.texts))?;
+        notes.push(format!(
+            "built from references: {} offers no rename",
+            language.display()
+        ));
+        // The file of a class-like that carries the old name is renamed with it, in the
+        // same all-or-nothing operation; one that does not keeps its name (§3.7 step 8).
+        let mut moved = None;
+        if crate::php::class_like(selected.kind) {
+            match crate::php::moved_file(file, old, new) {
+                Ok(Some(to)) => {
+                    notes.push(format!(
+                        "file: {} → {}",
+                        relative(root, file),
+                        relative(root, &to)
+                    ));
+                    let others = other_class_likes(tree, old);
+                    if !others.is_empty() {
+                        notes.push(format!(
+                            "the file also declares {}; it is renamed all the same",
+                            others.join(", ")
+                        ));
+                    }
+                    moved = Some(FileMove {
+                        from_rel: relative(root, file),
+                        to_rel: relative(root, &to),
+                        from: file.to_path_buf(),
+                        to,
+                    });
+                }
+                Ok(None) => notes.push(format!(
+                    "the file is not renamed, its name is not the class's: {}",
+                    relative(root, file)
+                )),
+                Err(why) => return Err(refuse(why)),
+            }
+        }
+        if !plan.left.is_empty() {
+            notes.push(format!(
+                "left alone, the range holds another name (an alias, or another spelling): {}",
+                plan.left
+                    .iter()
+                    .map(|l| format!("{}:{} `{}`", relative(root, &l.path), l.line, l.text))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
-        if Instant::now() >= deadline {
-            return Err("not renamed: deadline exceeded; nothing was changed".into());
-        }
-        let mut written = Vec::new();
-        for f in &files {
-            if let Err(e) = crate::edit::write_atomic(&f.file, f.bom, &f.new_text, &f.fingerprint) {
-                let mut restored = Vec::new();
-                let mut failed = Vec::new();
-                for previous in written.iter().rev() {
-                    let previous: &&RenameFile = previous;
-                    let result = crate::edit::fingerprint(&previous.file).and_then(|fp| {
-                        crate::edit::write_atomic(&previous.file, previous.bom, &previous.text, &fp)
-                            .map_err(|e| format!("{e:?}"))
-                    });
-                    if result.is_ok() {
-                        restored.push(previous.rel.clone());
-                    } else {
-                        failed.push(previous.rel.clone());
-                    }
-                }
-                let suffix = if failed.is_empty() {
-                    String::new()
-                } else {
-                    format!("; could not restore: {}", failed.join(", "))
-                };
-                return Err(format!(
-                    "not renamed: {}: {e:?}; restored: {}{suffix}",
-                    f.rel,
-                    restored.join(", ")
-                ));
+        Ok(Renamed {
+            files,
+            notes,
+            moved,
+            member: matches!(selected.kind, "method" | "field" | "constant")
+                .then(|| selected.kind.to_owned()),
+            selection: Some(selection),
+        })
+    }
+    /// Whether `new` already names a symbol beside `selected` in its scope: the siblings in
+    /// the file's tree, then what `workspace/symbol` knows in the same namespace.
+    #[allow(clippy::too_many_arguments)]
+    fn php_scope_collision(
+        &self,
+        root: &Path,
+        client: &Arc<Client>,
+        tree: &[Value],
+        file: &Path,
+        selected: &Found,
+        new: &str,
+        variable: bool,
+        deadline: Instant,
+    ) -> Result<Option<String>, String> {
+        let Some((found, siblings, above)) = php_locate(tree, &mut Vec::new(), &selected.path)
+        else {
+            return Ok(None);
+        };
+        let container = above.join("\\");
+        let scope = || {
+            if container.is_empty() {
+                "in the global namespace".to_owned()
+            } else {
+                format!("in {container}")
             }
-            written.push(f);
+        };
+        if let Some(hit) = crate::php::collision(
+            siblings.iter().filter(|s| !std::ptr::eq(*s, found)),
+            new,
+            variable,
+        ) {
+            let line = number(
+                hit.get("selectionRange")
+                    .and_then(|r| r.get("start"))
+                    .and_then(|s| s.get("line")),
+            ) + 1;
+            return Ok(Some(format!(
+                "{new} already names a {} {} ({}:{line})",
+                kind(number(hit.get("kind"))),
+                scope(),
+                relative(root, file)
+            )));
         }
+        if variable {
+            return Ok(None);
+        }
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let items = client
+            .request(
+                "workspace/symbol",
+                crate::lsp::obj(vec![("query", crate::lsp::s(new))]),
+                timeout,
+            )
+            .unwrap_or(Value::Null);
+        if let Some(hit) = items
+            .as_array()
+            .and_then(|items| crate::php::taken(items, &container, new, variable))
+        {
+            let where_ = hit
+                .get("location")
+                .and_then(|l| l.str_at("uri"))
+                .and_then(crate::lsp::decode_file_uri)
+                .map(|p| inside_root(root, &p).unwrap_or_else(|| p.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "no file".into());
+            return Ok(Some(format!(
+                "{new} already names a {} {} ({})",
+                kind(number(hit.get("kind"))),
+                scope(),
+                where_
+            )));
+        }
+        Ok(None)
+    }
+    /// §3.7 steps 6 and 7: diagnostics before, every file written (and the file of a
+    /// class-like renamed), diagnostics after.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_rename(
+        &self,
+        root: &Path,
+        server: &Path,
+        language: Lang,
+        client: &Arc<Client>,
+        Renamed {
+            mut files,
+            mut notes,
+            moved,
+            member,
+            selection,
+        }: Renamed,
+        name_path: &str,
+        new_name: &str,
+        declaring: &Path,
+        deadline: Instant,
+        old_name: &str,
+    ) -> Result<String, String> {
         // Every file gets its new text before any is checked: one file's errors depend on the others.
         // clangd builds a source file against the headers it holds as open text: headers go first.
+        // Intelephense publishes a use site's diagnostics before it reads a renamed declaration
+        // that reaches it later (measured): the declaring file goes first.
         let header = |f: &RenameFile| {
             let ext = f.file.extension().and_then(|e| e.to_str()).unwrap_or("");
             matches!(ext, "h" | "hpp" | "hh" | "hxx")
         };
+        let declares = |f: &RenameFile| f.file == declaring;
         let mut order: Vec<usize> = (0..files.len()).collect();
-        order.sort_by_key(|i| !header(&files[*i]));
-        let mut sends = vec![(0, false); files.len()];
-        for i in order {
+        order.sort_by_key(|i| {
+            let f = &files[*i];
+            (!declares(f), !header(f))
+        });
+        // The file of a renamed class-like is at its new path from the move on: the
+        // server's pushes for it come under the new URI.
+        let serving = |file: &Path| -> PathBuf {
+            match &moved {
+                Some(moved) if moved.from == file => moved.to.clone(),
+                _ => file.to_path_buf(),
+            }
+        };
+        // The diagnostics before and after the writes share one budget (§3.7 step 6): a
+        // rename of dozens of files would else spend the whole deadline on them. The files
+        // past it are reported as not checked, and the writes are complete either way.
+        let diagnostics_start = Instant::now();
+        let mut before = vec![None; files.len()];
+        // Opened together, then waited for one after the other: Intelephense diagnoses each
+        // open document in one go, so one save is told of for all (one file at a time took
+        // 2.1 s each: half of a small rename's time).
+        let mut opened = Vec::new();
+        for &i in order.iter().take(DIAGNOSTICS_FILES) {
             let f = &files[i];
-            let pushes = push_count(&client, &f.file);
+            let pushes = push_count(client, &f.file);
+            let sent_at = Instant::now();
+            let sent = client
+                .open(&f.file, &f.text)
+                .map_err(|e| format!("not renamed: {e}"))?;
+            opened.push((i, pushes, sent, sent_at));
+        }
+        let before_end = (diagnostics_start + DIAGNOSTICS_BUDGET / 2).min(deadline);
+        if language == Lang::Php {
+            // Intelephense diagnoses at once when told of a save (§3.5): a file whose text
+            // was just sent, or that holds no current diagnosis, is diagnosed by the one
+            // didSave; a file already diagnosed for its text, with the symbols read since,
+            // needs nothing.
+            let waiting: Vec<usize> = opened
+                .iter()
+                .filter(|(i, _, sent, _)| {
+                    *sent || intelephense_stored(client, &files[*i].file).is_none()
+                })
+                .map(|(i, _, _, _)| *i)
+                .collect();
+            if !waiting.is_empty() {
+                // The one save diagnoses every open document, each with the symbols the
+                // server holds of the others: those of the texts just sent are read first.
+                client.take_symbols(before_end, None);
+                // The saved document itself is not diagnosed again when the server holds a
+                // diagnosis of its text (made, say, when its index run ended): its text is
+                // sent again, unchanged (Client::touch), so that it is.
+                if !opened
+                    .iter()
+                    .any(|(i, _, sent, _)| *i == waiting[0] && *sent)
+                {
+                    let _ = client.touch(&files[waiting[0]].file);
+                }
+                intelephense_saved(client, &files[waiting[0]].file);
+                for &i in &waiting {
+                    before[i] = intelephense_diagnostics(client, &files[i].file, before_end);
+                }
+            }
+            for (i, _, sent, _) in &opened {
+                if !*sent && before[*i].is_none() {
+                    before[*i] = intelephense_stored(client, &files[*i].file);
+                }
+            }
+        } else {
+            for (i, pushes, sent, sent_at) in opened {
+                before[i] = current_diagnostics(
+                    client,
+                    &files[i].file,
+                    language,
+                    sent,
+                    pushes,
+                    sent_at,
+                    before_end,
+                );
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("not renamed: deadline exceeded; nothing was changed".into());
+        }
+        let mut written: Vec<usize> = Vec::new();
+        for (i, f) in files.iter().enumerate() {
+            if let Err(e) = crate::edit::write_atomic(&f.file, f.bom, &f.new_text, &f.fingerprint) {
+                let (restored, failed) = undo_rename(&files, &written, None);
+                let suffix = restore_note(&restored, &failed);
+                return Err(format!("not renamed: {}: {e:?}{suffix}", f.rel));
+            }
+            written.push(i);
+        }
+        // The file of a renamed class-like: a plain rename in the same folder, which keeps
+        // the mode; no git, no index. From here on the declaring file is its new path.
+        let moved_index = moved
+            .as_ref()
+            .and_then(|m| files.iter().position(|f| f.file == m.from));
+        if let Some(moved) = &moved {
+            if let Err(e) = crate::edit::move_file(&moved.from, &moved.to) {
+                let (restored, failed) = undo_rename(&files, &written, None);
+                let suffix = restore_note(&restored, &failed);
+                return Err(format!(
+                    "not renamed: {} → {}: {e}{suffix}",
+                    moved.from_rel, moved.to_rel
+                ));
+            }
+            if let Some(i) = moved_index {
+                files[i].rel = moved.to_rel.clone();
+            }
+        }
+        // tocapu's own edit: the index of these files is brought up to date in the background.
+        client.reindex_later();
+        let mut sends = vec![(0, false, Instant::now()); files.len()];
+        for &i in &order {
+            let f = &files[i];
+            // The file of a renamed class-like is told to the server with its move, below.
+            if moved_index == Some(i) {
+                continue;
+            }
+            let pushes = push_count(client, &f.file);
+            let sent_at = Instant::now();
             let sent = client.open(&f.file, &f.new_text).unwrap_or(false);
             if Lang::from_path(&f.file) == Some(Lang::Vue) {
                 let (vue_root, _) = server_root(&f.file, root, Lang::Vue);
@@ -1304,15 +2067,102 @@ impl Tools {
                     let _ = vue.open(&f.file, &f.new_text);
                 }
             }
-            client.saved(&f.file);
-            sends[i] = (pushes, sent);
+            // Intelephense diagnoses every open document on one didSave: one, below.
+            if language != Lang::Php {
+                client.saved(&f.file);
+            }
+            sends[i] = (pushes, sent, sent_at);
         }
-        let mut after = Vec::new();
-        for (f, (pushes, sent)) in files.iter().zip(sends).take(20) {
-            after.push(current_diagnostics(
-                &client, &f.file, language, sent, pushes, deadline,
-            ));
+        if let Some(moved) = &moved {
+            // didClose the old document, deleted + created to the server, wait for the
+            // index, didOpen the new one (Client::file_moved).
+            let text = moved_index
+                .map(|i| files[i].new_text.as_str())
+                .unwrap_or("");
+            if let Err(e) = client.file_moved(&moved.from, &moved.to, text, deadline) {
+                let (restored, failed) = undo_rename(&files, &written, Some(moved));
+                let suffix = restore_note(&restored, &failed);
+                return Err(format!("not renamed: {e}{suffix}"));
+            }
+            if let Some(i) = moved_index {
+                sends[i] = (push_count(client, &moved.to), true, Instant::now());
+            }
         }
+        if language == Lang::Php {
+            // The save diagnoses every open document, each with the symbols the server
+            // holds of the others, in the order it opened them (its `refreshOpenDocuments`):
+            // a use site diagnosed before a renamed declaration was read again reported
+            // the old name as missing (measured: 17 false errors after a rename of a
+            // constant over 45 files). So the server reads every changed file's symbols
+            // first (an outline request each, Client::take_symbols), then is told of the
+            // save.
+            client.take_symbols(deadline, None);
+            client.saved(&serving(declaring));
+        }
+        let mut after = vec![None; files.len()];
+        // The scan for the old name (below) reads the files as written and needs nothing
+        // from the server: it runs while the server diagnoses.
+        let scan_root = root.to_path_buf();
+        let scan_name = old_name.trim_start_matches('$').to_owned();
+        let scan_fallback = scan_name.clone();
+        let old_file_name = moved
+            .as_ref()
+            .and_then(|m| m.from.file_name().and_then(|n| n.to_str()))
+            .map(str::to_owned);
+        let scan_file = old_file_name.clone();
+        let scan = std::thread::spawn(move || {
+            scan_names(
+                &scan_root,
+                language,
+                &scan_name,
+                member.as_deref(),
+                scan_file.as_deref(),
+            )
+        });
+        // The save diagnoses the declaring file first and then the other open documents,
+        // all with the symbols read since (Client::take_symbols): every push after it is
+        // an answer (intelephense_diagnostics).
+        for &i in order.iter().take(DIAGNOSTICS_FILES) {
+            let (pushes, sent, sent_at) = sends[i];
+            let path = serving(&files[i].file);
+            after[i] = if language == Lang::Php {
+                intelephense_diagnostics(
+                    client,
+                    &path,
+                    (diagnostics_start + DIAGNOSTICS_BUDGET).min(deadline),
+                )
+            } else {
+                current_diagnostics(
+                    client,
+                    &path,
+                    language,
+                    sent,
+                    pushes,
+                    sent_at,
+                    (diagnostics_start + DIAGNOSTICS_BUDGET).min(deadline),
+                )
+            };
+        }
+        // The session's "already read" state follows the file: a symbol read under the old
+        // path counts as read under the new one (the edits of a rename move no line).
+        let encoding = lock(&client.encoding).clone();
+        if let Some(moved) = &moved
+            && let Some(i) = moved_index
+            && let Ok(tree) = client.symbols(&moved.to, deadline)
+        {
+            let tree = normalize_symbols(tree, language);
+            move_seen(
+                &self.seen,
+                &moved.from,
+                &moved.to,
+                &files[i].text,
+                &files[i].new_text,
+                tree.as_array().unwrap_or(&[]),
+                language,
+                &encoding,
+            );
+        }
+
         let count: usize = files.iter().map(|f| f.edits.len()).sum();
         let mut listing = files
             .iter()
@@ -1323,17 +2173,56 @@ impl Tools {
         if files.len() > 8 {
             listing.push_str(&format!(" · … {} more", files.len() - 8));
         }
-        let diagnostics = rename_diagnostics(language, &files, &before, &after);
-        Ok(format!(
-            "renamed {} → {}: {} edits in {} files\n  {}\n{}{}",
-            selected.path,
+        let attempted: Vec<bool> = (0..files.len())
+            .map(|i| order[..DIAGNOSTICS_FILES.min(order.len())].contains(&i))
+            .collect();
+        let diagnostics = rename_diagnostics(language, &files, &attempted, &before, &after);
+        let mut output = format!(
+            "renamed {} → {}: {} edits in {} files\n  {}\n{}",
+            name_path,
             new_name,
             count,
             files.len(),
             listing,
-            diagnostics,
-            clangd_notice(language, &server).map_or(String::new(), |n| format!("\n{n}"))
-        ))
+            diagnostics
+        );
+        if let Some(notice) = clangd_notice(language, server) {
+            notes.insert(0, notice.to_owned());
+        }
+        // The server renames what it resolved; a mention in a comment or a string stays,
+        // and so does a use it did not see. Read for, never claimed complete.
+        // Intelephense selects `$name`; the scan looks for the name without it.
+        let scan = scan
+            .join()
+            .unwrap_or_else(|_| scan_names(root, language, &scan_fallback, None, None));
+        // A use of the old member name that was not edited is asked of the server first:
+        // one whose definition the server gives is a use of another class's member.
+        let uses = resolved_uses(
+            client, root, &scan.uses, declaring, &serving, selection, &encoding, deadline,
+        );
+        if !uses.is_empty() {
+            notes.insert(0, format_possible_uses(&uses));
+        }
+        if !scan.file_lines.is_empty() {
+            notes.push(format_file_lines(
+                old_file_name.as_deref().unwrap_or(""),
+                &scan.file_lines,
+            ));
+        }
+        let listed_elsewhere = !scan.uses.is_empty() || !scan.file_lines.is_empty();
+        notes.push(format_leftovers(
+            language,
+            &scan.leftovers,
+            listed_elsewhere,
+        ));
+        if let Some(note) = format_unread(&scan.unread) {
+            notes.push(note);
+        }
+        for note in notes {
+            output.push('\n');
+            output.push_str(&note);
+        }
+        Ok(output)
     }
     pub fn replace_symbol(&self, args: Option<&Value>) -> Result<String, String> {
         self.edit(args, false)
@@ -1378,7 +2267,10 @@ impl Tools {
                 &attempt.pending.composed.file,
                 &attempt.fingerprint,
             ) {
-                Ok(()) => return Ok(attempt.pending),
+                Ok(()) => {
+                    attempt.pending.client.reindex_later();
+                    return Ok(attempt.pending);
+                }
                 Err(crate::edit::WriteError::Changed) if !retry => retry = true,
                 Err(crate::edit::WriteError::Changed) => {
                     return Err(format!(
@@ -1401,17 +2293,27 @@ impl Tools {
             .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
+        client.refresh_database();
+        let sent_at = Instant::now();
         let before_sync = push_count(&client, &file);
         let changed = client.sync_open().map_err(|e| e.to_string())?;
         let sent_sync = changed.iter().any(|p| p == &file);
         let before_open = push_count(&client, &file);
         let sent_open = client.open(&file, &text).map_err(|e| e.to_string())?;
+        let text_sent = if language == Lang::Php {
+            // Intelephense diagnoses at once when told of a save (§3.5): one is told of
+            // when the text was sent or no current diagnosis of the file's text is held.
+            intelephense_edit(&client, &file, sent_sync || sent_open, deadline)
+        } else {
+            sent_sync || sent_open
+        };
         let before = current_diagnostics(
             &client,
             &file,
             language,
-            sent_sync || sent_open,
+            text_sent,
             if sent_sync { before_sync } else { before_open },
+            sent_at,
             deadline,
         );
         let symbol_client = self.open_symbols(&server, language, &file, &text, deadline)?;
@@ -1509,12 +2411,20 @@ impl Tools {
             .map(|(_, text)| text)
             .unwrap_or_else(|_| pending.composed.file.clone());
         let pushes_before = push_count(&pending.client, &pending.file);
+        let sent_at = Instant::now();
         let sent = pending
             .client
             .open(&pending.file, &pending.composed.file)
             .ok();
         let mut symbol_client = None;
         if sent.is_some() {
+            if pending.language == Lang::Php {
+                // The save diagnoses the other open documents too, with the symbols the server
+                // holds of them (Client::take_symbols); this file's are read by its own diagnosis.
+                pending
+                    .client
+                    .take_symbols(pending.deadline, Some(&pending.file));
+            }
             pending.client.saved(&pending.file);
             symbol_client = self.root.as_ref().ok().and_then(|root| {
                 let (server, _) = server_root(&pending.file, root, pending.language);
@@ -1531,6 +2441,7 @@ impl Tools {
         Written {
             source,
             pushes_before,
+            sent_at,
             sent,
             symbol_client,
         }
@@ -1543,6 +2454,7 @@ impl Tools {
         let Written {
             source,
             pushes_before,
+            sent_at,
             sent,
             symbol_client,
         } = written;
@@ -1565,13 +2477,14 @@ impl Tools {
                 pending.language,
                 sent,
                 pushes_before,
+                sent_at,
                 pending.deadline,
             )
         });
         let Some(symbol_client) = symbol_client else {
             return (fallback.0, fallback.1, fallback.2, after);
         };
-        let Ok(raw_tree) = symbol_client.symbols(&pending.file, pending.deadline) else {
+        let Ok(raw_tree) = symbol_client.symbols_now(&pending.file, pending.deadline) else {
             return (fallback.0, fallback.1, fallback.2, after);
         };
         if ensure_hierarchical(&raw_tree, &pending.raw).is_err() {
@@ -1693,6 +2606,92 @@ fn require_seen(
     Err(unseen_message(name_path, file, first, last, symbol))
 }
 
+/// Moves the session's "already read" state from a renamed file's old path to its new
+/// one: every symbol of the file's tree that was read in the old text (the edits of a
+/// rename move no line) counts as read at the new path, so `replace_symbol` works there
+/// without another read. Returns how many were moved.
+#[allow(clippy::too_many_arguments)]
+fn move_seen(
+    seen: &Mutex<SeenSet>,
+    from: &Path,
+    to: &Path,
+    old_text: &str,
+    new_text: &str,
+    tree: &[Value],
+    language: Lang,
+    encoding: &str,
+) -> usize {
+    let mut moved = 0;
+    let mut seen = lock(seen);
+    each_symbol(tree, &mut |symbol| {
+        let Some((first, last)) = symbol_bounds(symbol, new_text, language, encoding) else {
+            return;
+        };
+        let (Some(old_span), Some(new_span)) = (
+            crate::edit::line_span(old_text, first, last),
+            crate::edit::line_span(new_text, first, last),
+        ) else {
+            return;
+        };
+        if seen.contains_symbol(from, old_span) {
+            seen.note(to, new_span);
+            // The old path is gone; it keeps nothing.
+            seen.hashes.remove(&seen_hash(from, old_span));
+            moved += 1;
+        }
+    });
+    moved
+}
+
+/// The end of a refusal that put files back: what is as it was, and what is not.
+fn restore_note(restored: &[String], failed: &[String]) -> String {
+    let mut note = String::new();
+    if !restored.is_empty() {
+        note.push_str(&format!("; restored: {}", restored.join(", ")));
+    }
+    if !failed.is_empty() {
+        note.push_str(&format!("; could not restore: {}", failed.join(", ")));
+    }
+    note
+}
+/// Puts back what a rename wrote before it failed: the file of a class-like its name
+/// first, then the texts in reverse order. What could not be put back is named.
+fn undo_rename(
+    files: &[RenameFile],
+    written: &[usize],
+    moved: Option<&FileMove>,
+) -> (Vec<String>, Vec<String>) {
+    let mut restored = Vec::new();
+    let mut failed = Vec::new();
+    let name_back = moved.is_none_or(|m| crate::edit::move_file(&m.to, &m.from).is_ok());
+    if let Some(moved) = moved
+        && !name_back
+    {
+        failed.push(format!("{} (still at {})", moved.from_rel, moved.to_rel));
+    }
+    for &i in written.iter().rev() {
+        let previous = &files[i];
+        // A file whose name could not be put back keeps its new text where it is.
+        if !name_back && moved.is_some_and(|m| m.from == previous.file) {
+            continue;
+        }
+        let rel = match moved {
+            Some(moved) if moved.from == previous.file => moved.from_rel.clone(),
+            _ => previous.rel.clone(),
+        };
+        let result = crate::edit::fingerprint(&previous.file).and_then(|fp| {
+            crate::edit::write_atomic(&previous.file, previous.bom, &previous.text, &fp)
+                .map_err(|e| format!("{e:?}"))
+        });
+        if result.is_ok() {
+            restored.push(rel);
+        } else {
+            failed.push(rel);
+        }
+    }
+    (restored, failed)
+}
+
 #[derive(Debug)]
 struct WriteInput {
     name: String,
@@ -1759,6 +2758,9 @@ struct Pending {
 struct Written {
     source: String,
     pushes_before: u64,
+    /// When the text was given to the server; what it says of the file from then on is
+    /// of that text.
+    sent_at: Instant,
     /// Whether the text was new to the server; `None` if it is gone.
     sent: Option<bool>,
     symbol_client: Option<Arc<Client>>,
@@ -1938,6 +2940,28 @@ fn file_language(file: &Path) -> Result<Lang, String> {
         )
     })
 }
+/// Folders that hold dependencies or output, never the project's own sources.
+const SKIP_DIRS: [&str; 9] = [
+    ".git",
+    "node_modules",
+    "target",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+];
+/// Whether a folder is left out: one of those, a Python environment under any name, or the
+/// `var` and `cache` a PHP framework writes beside composer.json (elsewhere those names are
+/// a project's own: Go's `internal/cache`).
+pub(crate) fn skipped_dir(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    SKIP_DIRS.contains(&name.as_ref())
+        || path.join("pyvenv.cfg").is_file()
+        || matches!(name.as_ref(), "var" | "cache")
+            && path.with_file_name("composer.json").is_file()
+}
 fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
     fn visit(dir: &Path, language: Lang, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1950,21 +2974,7 @@ fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
             };
             if kind.is_file() && Lang::from_path(&path) == Some(language) {
                 out.push(path);
-            } else if kind.is_dir()
-                && depth < 3
-                && ![
-                    ".git",
-                    "node_modules",
-                    "target",
-                    "vendor",
-                    ".venv",
-                    "venv",
-                    "__pycache__",
-                    "dist",
-                    "build",
-                ]
-                .contains(&entry.file_name().to_string_lossy().as_ref())
-            {
+            } else if kind.is_dir() && depth < 3 && !skipped_dir(&path) {
                 visit(&path, language, depth + 1, out);
             }
         }
@@ -1973,6 +2983,384 @@ fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
     visit(dir, language, 1, &mut out);
     out.sort();
     out
+}
+/// The line a rename ends with, for every language: what the scan for the old name found
+/// below the project root. The server renames what it resolved; a mention in a comment or a
+/// string stays, and so does a use it did not see. Said, never claimed complete. With
+/// `listed_apart` some lines were listed on their own above (possible uses, a file name).
+fn format_leftovers(language: Lang, leftovers: &[(String, u64)], listed_apart: bool) -> String {
+    if leftovers.is_empty() {
+        return if listed_apart {
+            "no other line that was searched still holds the old name as a whole word".to_owned()
+        } else {
+            "no line that was searched still holds the old name as a whole word".to_owned()
+        };
+    }
+    let scope = if language == Lang::Php {
+        "comments, strings, YAML/XML/Twig/Neon configuration, or uses the server did not see"
+    } else {
+        "comments, strings, or uses the server did not see"
+    };
+    let mut list = leftovers
+        .iter()
+        .take(10)
+        .map(|(path, line)| format!("{path}:{line}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if leftovers.len() > 10 {
+        list.push_str(&format!(" · and {} more", leftovers.len() - 10));
+    }
+    format!(
+        "old name still in {} lines ({scope}): {list}",
+        leftovers.len()
+    )
+}
+/// What the scan did not search, said with its result: the old name may still be there.
+fn format_unread(unread: &[String]) -> Option<String> {
+    let first = unread.iter().take(8).cloned().collect::<Vec<_>>();
+    let more = match unread.len() - first.len() {
+        0 => String::new(),
+        n => format!(" · and {n} more"),
+    };
+    (!first.is_empty()).then(|| format!("not searched: {}{more}", first.join(" · ")))
+}
+/// The possible uses of a renamed PHP member that stay, first in the answer: up to
+/// `USES_LISTED` `file:line` with the line, then the count of the rest.
+fn format_possible_uses(uses: &[(String, u64, String)]) -> String {
+    let mut out = format!(
+        "possible uses left, the type is unknown ({} {}, not edited):",
+        uses.len(),
+        if uses.len() == 1 { "line" } else { "lines" }
+    );
+    for (path, line, text) in uses.iter().take(USES_LISTED) {
+        out.push_str(&format!("\n  {path}:{line}  {text}"));
+    }
+    if uses.len() > USES_LISTED {
+        out.push_str(&format!("\n  and {} more", uses.len() - USES_LISTED));
+    }
+    out
+}
+/// The lines that still hold a renamed PHP file's old name as text, before the other
+/// remaining names.
+fn format_file_lines(file_name: &str, lines: &[(String, u64)]) -> String {
+    let mut list = lines
+        .iter()
+        .take(10)
+        .map(|(path, line)| format!("{path}:{line}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if lines.len() > 10 {
+        list.push_str(&format!(" · and {} more", lines.len() - 10));
+    }
+    format!(
+        "{file_name} is still written in {} {} (require, include, classmap, YAML, XML; not changed): {list}",
+        lines.len(),
+        if lines.len() == 1 { "line" } else { "lines" }
+    )
+}
+/// What the scan after a rename found below the project root (§3.7 step 9).
+struct Scan {
+    /// Lines that hold the old name as a whole word, other than the ones listed apart.
+    leftovers: Vec<(String, u64)>,
+    /// PHP: uses of the old member name that were not edited, the type unknown.
+    uses: Vec<UseSite>,
+    /// PHP: lines that hold the old file name of a renamed class-like as text.
+    file_lines: Vec<(String, u64)>,
+    /// What was not searched: folders left out, links, files that cannot be read.
+    unread: Vec<String>,
+}
+/// A line that may use a renamed PHP method, property or constant: `->old(`, `::old`,
+/// `'old'` in a callable.
+struct UseSite {
+    path: PathBuf,
+    rel: String,
+    line: u64,
+    /// The line, trimmed.
+    text: String,
+    /// Byte offsets of the name's uses on the line, in the file's text.
+    bytes: Vec<usize>,
+}
+/// At most this many possible uses are asked of the server, within this time.
+const USES_ASKED: usize = 120;
+const USES_BUDGET: Duration = Duration::from_secs(4);
+const USES_LISTED: usize = 20;
+
+/// Lines of the project's files that hold `name` as a whole word: what a rename left
+/// behind (comments, strings, uses the server did not see). Every file is read, so this is
+/// not bounded the way the server's answer is. For PHP the templates and configuration
+/// files a name may be written in are read too, without case, as PHP itself spells names.
+#[cfg(test)]
+fn leftover_lines(root: &Path, language: Lang, name: &str) -> Vec<(String, u64)> {
+    let mut out = scan_names(root, language, name, None, None).leftovers;
+    out.sort();
+    out
+}
+/// The scan after a rename: the lines with the old name, and for PHP the uses of a
+/// renamed member the server may have missed (`member`: `kind`'s name) and the lines that
+/// hold the old file name of a renamed class-like (`file_name`). A possible use is not
+/// counted among the other remaining names: it is listed apart, and so is a file name.
+fn scan_names(
+    root: &Path,
+    language: Lang,
+    name: &str,
+    member: Option<&str>,
+    file_name: Option<&str>,
+) -> Scan {
+    fn extension(path: &Path) -> String {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+    fn visit(
+        dir: &Path,
+        root: &Path,
+        language: Lang,
+        name: &str,
+        member: Option<&str>,
+        file_name: Option<&str>,
+        scan: &mut Scan,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            scan.unread
+                .push(format!("{}/ (not readable)", relative(root, dir)));
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() {
+                let names = scanned_for_names(&path, language);
+                let file_name_here = file_name.is_some_and(|_| {
+                    names || crate::php::FILE_NAME_EXTENSIONS.contains(&extension(&path).as_str())
+                });
+                if !(names || file_name_here) {
+                    continue;
+                }
+                // A regular file below the root, at most 8 MB (tools::project_text).
+                let rel = relative(root, &path);
+                let Ok(text) = project_text(root, &path) else {
+                    scan.unread
+                        .push(format!("{rel} (not UTF-8, too large or not readable)"));
+                    continue;
+                };
+                let member = member.filter(|_| Lang::from_path(&path) == Some(Lang::Php));
+                let mut start = 0;
+                for (n, line) in text.split_inclusive('\n').enumerate() {
+                    let line_number = n as u64 + 1;
+                    let content = line.trim_end_matches(['\r', '\n']);
+                    let uses = member
+                        .filter(|_| !crate::php::comment_line(content))
+                        .map(|member| crate::php::possible_uses(content, name, member))
+                        .unwrap_or_default();
+                    let file_line = file_name_here
+                        && file_name.is_some_and(|f| crate::php::holds_file_name(content, f));
+                    let indent = content.len() - content.trim_start().len();
+                    if let Some(first) = uses.first() {
+                        scan.uses.push(UseSite {
+                            path: path.clone(),
+                            rel: rel.clone(),
+                            line: line_number,
+                            text: shortened(content.trim(), first - indent),
+                            bytes: uses.iter().map(|at| start + at).collect(),
+                        });
+                    }
+                    if uses.is_empty()
+                        && !file_line
+                        && names
+                        && has_word(content, name, language == Lang::Php)
+                    {
+                        scan.leftovers.push((rel.clone(), line_number));
+                    }
+                    if file_line {
+                        scan.file_lines.push((rel.clone(), line_number));
+                    }
+                    start += line.len();
+                }
+            } else if kind.is_dir() {
+                if !skipped_dir(&path) {
+                    visit(&path, root, language, name, member, file_name, scan);
+                } else if entry.file_name() != ".git" {
+                    scan.unread.push(format!("{}/", relative(root, &path)));
+                }
+            } else if kind.is_symlink()
+                && (scanned_for_names(&path, language)
+                    || std::fs::metadata(&path).is_ok_and(|m| m.is_dir()))
+            {
+                scan.unread
+                    .push(format!("{} (link)", relative(root, &path)));
+            }
+        }
+    }
+    let mut scan = Scan {
+        leftovers: Vec::new(),
+        uses: Vec::new(),
+        file_lines: Vec::new(),
+        unread: Vec::new(),
+    };
+    visit(root, root, language, name, member, file_name, &mut scan);
+    scan.leftovers.sort();
+    scan.file_lines.sort();
+    scan.unread.sort();
+    scan
+}
+
+/// At most 200 characters of `line` around byte `at`: a minified file is one line.
+fn shortened(line: &str, at: usize) -> String {
+    if line.chars().nth(200).is_none() {
+        return line.to_owned();
+    }
+    let before = line[..at].chars().rev().take(80).map(char::len_utf8);
+    let start = at - before.sum::<usize>();
+    let text: String = line[start..].chars().take(200).collect();
+    let cut = start + text.len() < line.len();
+    format!(
+        "{}{text}{}",
+        if start > 0 { "…" } else { "" },
+        if cut { "…" } else { "" }
+    )
+}
+/// The possible uses that stay in the answer: `textDocument/definition` at each name;
+/// one the server resolves is a use of another class's member and is left out, unless it
+/// resolves to the renamed symbol itself (a use the references missed). Bounded by
+/// `USES_ASKED` and `USES_BUDGET`; the ones not asked about are listed.
+#[allow(clippy::too_many_arguments)]
+fn resolved_uses(
+    client: &Arc<Client>,
+    root: &Path,
+    uses: &[UseSite],
+    declaring: &Path,
+    serving: &impl Fn(&Path) -> PathBuf,
+    selection: Option<crate::edit::Range>,
+    encoding: &str,
+    deadline: Instant,
+) -> Vec<(String, u64, String)> {
+    let end = (Instant::now() + USES_BUDGET).min(deadline);
+    let mut texts: HashMap<PathBuf, String> = HashMap::new();
+    let mut out = Vec::new();
+    let mut asked = 0;
+    for site in uses {
+        let left = |out: &mut Vec<(String, u64, String)>| {
+            out.push((site.rel.clone(), site.line, site.text.clone()))
+        };
+        if Instant::now() >= end || asked >= USES_ASKED {
+            left(&mut out);
+            continue;
+        }
+        let text = match texts.entry(site.path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(project_text(root, &site.path).unwrap_or_default())
+            }
+        };
+        if client.open(&site.path, text).is_err() {
+            left(&mut out);
+            continue;
+        }
+        // Of several uses on one line, the line is said once, at the first that is left.
+        for byte in &site.bytes {
+            let position = crate::edit::byte_position(text, *byte, encoding);
+            let Some(position) = position.filter(|_| Instant::now() < end && asked < USES_ASKED)
+            else {
+                left(&mut out);
+                break;
+            };
+            asked += 1;
+            let params = crate::lsp::obj(vec![
+                (
+                    "textDocument",
+                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&site.path)))]),
+                ),
+                (
+                    "position",
+                    crate::lsp::obj(vec![
+                        ("line", Value::Num(position.line as f64)),
+                        ("character", Value::Num(position.character as f64)),
+                    ]),
+                ),
+            ]);
+            let result = client
+                .request(
+                    "textDocument/definition",
+                    params,
+                    end.saturating_duration_since(Instant::now()),
+                )
+                .unwrap_or(Value::Null);
+            let resolved = definition_locations(&result);
+            let to_renamed = resolved.iter().any(|(path, range)| {
+                serving(declaring) == *path
+                    && selection.is_some_and(|s| {
+                        s.start.line <= range.start.line && range.start.line <= s.end.line
+                    })
+            });
+            if resolved.is_empty() || to_renamed {
+                left(&mut out);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// What `textDocument/definition` answered: a location, a list of them, or links.
+fn definition_locations(result: &Value) -> Vec<(PathBuf, crate::edit::Range)> {
+    let mut out = php_locations(result);
+    if out.is_empty()
+        && let Some(items) = result.as_array()
+    {
+        for item in items {
+            if let (Some(uri), Some(range)) = (
+                item.str_at("targetUri"),
+                item.get("targetSelectionRange").and_then(lsp_range),
+            ) && let Some(path) = crate::lsp::decode_file_uri(uri)
+            {
+                out.push((canonical(&path).unwrap_or(path), range));
+            }
+        }
+    }
+    out
+}
+/// Whether the scan for an old name reads `path`: a file of `language`, and for PHP a
+/// template or configuration file as well (§3.7).
+fn scanned_for_names(path: &Path, language: Lang) -> bool {
+    if Lang::from_path(path) == Some(language) {
+        return true;
+    }
+    // A component that uses a module, with or without a server that could read it.
+    if matches!(language, Lang::TypeScript | Lang::Vue)
+        && (Lang::from_path(path).is_some_and(|l| matches!(l, Lang::TypeScript | Lang::Vue))
+            || path
+                .extension()
+                .is_some_and(|e| e == "svelte" || e == "astro"))
+    {
+        return true;
+    }
+    language == Lang::Php
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| crate::php::SCAN_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+/// Whether `line` holds `name` as a whole word (letters, digits and `_` around it).
+fn has_word(line: &str, name: &str, fold_case: bool) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (line, name) = if fold_case {
+        (line.to_ascii_lowercase(), name.to_ascii_lowercase())
+    } else {
+        (line.to_owned(), name.to_owned())
+    };
+    let mut rest = line.as_str();
+    while let Some(at) = rest.find(name.as_str()) {
+        let before = rest[..at].chars().next_back();
+        let after = rest[at + name.len()..].chars().next();
+        if !before.is_some_and(word) && !after.is_some_and(word) {
+            return true;
+        }
+        rest = &rest[at + name.len()..];
+    }
+    false
 }
 fn normalize_symbols(mut tree: Value, language: Lang) -> Value {
     fn visit(items: &mut Vec<Value>, language: Lang, top: bool) {
@@ -2016,7 +3404,9 @@ fn normalize_symbols(mut tree: Value, language: Lang) -> Value {
                 if let Some((_, Value::Arr(children))) =
                     fields.iter_mut().find(|(k, _)| k == "children")
                 {
-                    if language == Lang::Kotlin {
+                    // kotlin-lsp and the Dart server list the unnamed constructor under its
+                    // own class, named like it; the class alone answers to that name.
+                    if matches!(language, Lang::Kotlin | Lang::Dart) {
                         children.retain(|c| {
                             number(c.get("kind")) != 9
                                 || c.str_at("name") != Some(parent_name.as_str())
@@ -2267,12 +3657,35 @@ fn push_snapshot(client: &Client, file: &Path) -> (u64, Vec<Value>) {
         state.diagnostics.get(file).cloned().unwrap_or_default(),
     )
 }
+/// Whether an analysis run that began after `since` has ended on the Dart server, which
+/// publishes only the files whose diagnostics changed and so may say nothing at all.
+fn analysis_ended_since(client: &Client, since: Instant, deadline: Instant) -> bool {
+    loop {
+        {
+            let st = lock(&client.state);
+            let active = st.indexing || st.progress_tokens.contains("ANALYZING");
+            if !active
+                && st.index_began.is_some_and(|b| b >= since)
+                && st.index_ended.is_some_and(|e| e >= since)
+            {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+/// The diagnostics of `file` after its text was sent (`text_sent`), or the ones the server
+/// holds (otherwise).
 fn current_diagnostics(
     client: &Client,
     file: &Path,
     language: Lang,
     text_sent: bool,
     pushes_before: u64,
+    sent_at: Instant,
     deadline: Instant,
 ) -> Option<Vec<Value>> {
     let (limit, quiet) = match language {
@@ -2282,9 +3695,26 @@ fn current_diagnostics(
         // clangd rebuilds the headers of a file before its final push: seconds on a big project.
         Lang::Cpp => (Duration::from_secs(20), Duration::from_millis(500)),
         Lang::Kotlin | Lang::Swift => (Duration::from_secs(5), Duration::ZERO),
+        // The analysis server re-reads what the change touches before it publishes.
+        Lang::Dart => (Duration::from_secs(8), Duration::ZERO),
+        // Intelephense diagnoses at once when told of a save (intelephense_diagnostics).
+        Lang::Php => (Duration::from_secs(6), Duration::ZERO),
         _ => (Duration::from_secs(3), Duration::from_secs(1)),
     };
     let end = (Instant::now() + limit).min(deadline);
+    if language == Lang::Php {
+        // A document whose text was sent is diagnosed by the save the caller told of
+        // (intelephense_diagnostics); one whose text was not sent holds its last diagnosis,
+        // if that is for the text tocapu sent last.
+        if !text_sent {
+            return intelephense_stored(client, file);
+        }
+        return intelephense_diagnostics(client, file, end);
+    }
+    if language == Lang::Dart && text_sent {
+        // See analysis_ended_since: the run that saw the text is the answer, pushed or not.
+        return analysis_ended_since(client, sent_at, end).then(|| push_snapshot(client, file).1);
+    }
     if matches!(
         language,
         Lang::Rust | Lang::Python | Lang::Kotlin | Lang::Swift
@@ -2353,7 +3783,14 @@ fn current_diagnostics(
         let now = Instant::now();
         if count > last {
             last = count;
-            changed_at = Some(now);
+            // Intelephense clears a file's diagnostics 20 ms after it is opened and publishes
+            // the real ones a second later (measured): the reset is not an answer.
+            let reset = language == Lang::Php
+                && stored.is_empty()
+                && now.duration_since(sent_at) < Duration::from_millis(500);
+            if !reset {
+                changed_at = Some(now);
+            }
         }
         if changed_at.is_some_and(|t| now.duration_since(t) >= quiet) {
             return Some(stored);
@@ -2363,6 +3800,68 @@ fn current_diagnostics(
         }
         std::thread::sleep(Duration::from_millis(50).min(end.saturating_duration_since(now)));
     }
+}
+/// Intelephense after tocapu told of a save (`Client::saved`, which follows the texts it
+/// sends and `Client::take_symbols`): the document's push comes at once, 7 to 90 ms
+/// (measured on 1.14.4), and every other open document's right after it. A push counts
+/// only when it is current (`intelephense_stored`): one made before a text was sent or a
+/// symbol re-read followed resolved names against the earlier texts. The server also
+/// diagnoses the open documents when an index run ends (its `indexingEnded`), which can
+/// fall before the save is told of (measured: a cold rename waited half its budget for a
+/// push that had come): such a current push is the same answer. Before this every file's
+/// own push was awaited 1 s after its didChange (Intelephense's default,
+/// DIAGNOSE_DEBOUNCE_WAIT), and earlier still a quiet second push per file.
+fn intelephense_diagnostics(client: &Client, file: &Path, end: Instant) -> Option<Vec<Value>> {
+    loop {
+        if let Some(items) = intelephense_stored(client, file) {
+            return Some(items);
+        }
+        let now = Instant::now();
+        if now >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10).min(end.saturating_duration_since(now)));
+    }
+}
+/// Intelephense's last diagnosis of `file` when it is for the text tocapu sent last and no
+/// text, file change or symbol re-read came after it; `None` otherwise, so that a file not
+/// diagnosed for its text is never taken as clean, nor one diagnosed while another open
+/// document still had the symbols of an earlier text (the server resolves names against
+/// those).
+fn intelephense_stored(client: &Client, file: &Path) -> Option<Vec<Value>> {
+    let sent_at = client.sent_at(file)?;
+    stored_current(sent_at, &lock(&client.state), file)
+}
+/// `intelephense_stored` once the text's sending time is known.
+fn stored_current(sent_at: Instant, state: &State, file: &Path) -> Option<Vec<Value>> {
+    let pushed_at = state.diagnostic_push_at.get(file).copied()?;
+    let items = state.diagnostics.get(file).cloned()?;
+    let current = state.diagnosed_with.get(file) == Some(&state.definitions);
+    (pushed_at >= sent_at && current).then_some(items)
+}
+/// Tells Intelephense of a save of `file` once the pushes a didOpen can still bring (a
+/// clear of what the server held) had 50 ms to arrive.
+fn intelephense_saved(client: &Client, file: &Path) {
+    std::thread::sleep(Duration::from_millis(50));
+    client.saved(file);
+}
+/// For one PHP file the edit tools and the diagnostics tool ask about: when its text was
+/// sent, or no current diagnosis of its text is held, the server first reads the symbols of
+/// the open documents it has not read since their text changed (Client::take_symbols), so
+/// that it diagnoses with the new names; a file whose text it holds gets it sent again
+/// (Client::touch), since the server keeps a diagnosis until the text changes (measured: a
+/// save alone published nothing). Then a save is told of and the caller waits for the push
+/// (intelephense_diagnostics). A current held diagnosis is the answer and nothing is sent.
+fn intelephense_edit(client: &Client, file: &Path, text_sent: bool, deadline: Instant) -> bool {
+    if !text_sent && intelephense_stored(client, file).is_some() {
+        return false;
+    }
+    client.take_symbols(deadline, Some(file));
+    if !text_sent {
+        let _ = client.touch(file);
+    }
+    intelephense_saved(client, file);
+    true
 }
 /// typescript-language-server has no pull diagnostics and its pushes carry no version and no end
 /// mark, so the answer is asked from tsserver itself through the server's `typescript.tsserverRequest`.
@@ -2539,7 +4038,13 @@ fn pull_diagnostic(client: &Client, file: &Path, deadline: Instant) -> Result<Va
             )]),
             remaining,
         );
-        if matches!(result, Err(Error::Rpc(-32801 | -32802, _))) && attempt < 3 {
+        // sourcekit-lsp says "Internal SourceKit error" while it takes in a changed database.
+        let again = match &result {
+            Err(Error::Rpc(-32801 | -32802, _)) => true,
+            Err(Error::Rpc(_, message)) => message.contains("Internal SourceKit error"),
+            _ => false,
+        };
+        if again && attempt < 3 {
             let pause = Duration::from_millis(200);
             if pull_deadline.saturating_duration_since(Instant::now()) < pause {
                 result = Err(Error::Timeout);
@@ -2729,11 +4234,522 @@ struct RenameFile {
     edits: Vec<crate::edit::TextEdit>,
 }
 
+/// A range as the client sends it.
+fn range_value(range: crate::edit::Range) -> Value {
+    let position = |p: crate::edit::Position| {
+        crate::lsp::obj(vec![
+            ("line", Value::Num(p.line as f64)),
+            ("character", Value::Num(p.character as f64)),
+        ])
+    };
+    crate::lsp::obj(vec![
+        ("start", position(range.start)),
+        ("end", position(range.end)),
+    ])
+}
+
+/// The symbol at `wanted` (a name path) in `tree`, with its siblings and the names
+/// above it: the path of the namespace and class it is in.
+fn php_locate<'a>(
+    symbols: &'a [Value],
+    path: &mut Vec<&'a str>,
+    wanted: &str,
+) -> Option<(&'a Value, &'a [Value], Vec<String>)> {
+    for symbol in symbols {
+        let Some(name) = symbol.str_at("name") else {
+            continue;
+        };
+        let components: Vec<_> = name.split('/').collect();
+        path.extend(components.iter().copied());
+        if path.join("/") == wanted {
+            let above = path[..path.len() - components.len()]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            return Some((symbol, symbols, above));
+        }
+        if let Some(children) = symbol.get("children").and_then(Value::as_array)
+            && let Some(found) = php_locate(children, path, wanted)
+        {
+            return Some(found);
+        }
+        for _ in components {
+            path.pop();
+        }
+    }
+    None
+}
+
+/// The first class-like symbol in `tree` that `accepts`.
+fn php_find_class<'a>(tree: &'a [Value], accept: &impl Fn(&'a Value) -> bool) -> Option<&'a Value> {
+    for symbol in tree {
+        if crate::php::class_like(kind(number(symbol.get("kind")))) && accept(symbol) {
+            return Some(symbol);
+        }
+        if let Some(children) = symbol.get("children").and_then(Value::as_array)
+            && let Some(found) = php_find_class(children, accept)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The other class-likes a file's outline declares (through its namespaces, not inside
+/// another class-like): they move with the file of a renamed class-like. By kind number,
+/// since Intelephense names a trait 2 and a namespace 3, both "module" in `kind`.
+fn other_class_likes(tree: &[Value], old: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    each_symbol(tree, &mut |symbol| {
+        if matches!(number(symbol.get("kind")), 2 | 5 | 10 | 11 | 23)
+            && let Some(name) = symbol.str_at("name")
+            && !name.eq_ignore_ascii_case(old)
+        {
+            out.push(name.to_owned());
+        }
+    });
+    out
+}
+
+/// The file (canonical) and range of a `Location`.
+fn php_location(location: &Value) -> Option<(PathBuf, crate::edit::Range)> {
+    let path = crate::lsp::decode_file_uri(location.str_at("uri")?)?;
+    let path = canonical(&path).unwrap_or(path);
+    Some((path, lsp_range(location.get("range")?)?))
+}
+
+/// The locations of a method's references, each as the range it covers.
+fn php_marked(locations: &[Value]) -> Vec<(PathBuf, crate::edit::Range)> {
+    locations.iter().filter_map(php_location).collect()
+}
+
+/// What `definition`, `implementation` or `references` answered: one location or many.
+fn php_locations(result: &Value) -> Vec<(PathBuf, crate::edit::Range)> {
+    match result {
+        Value::Arr(items) => items.iter().filter_map(php_location).collect(),
+        location @ Value::Obj(_) => php_location(location).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn php_overlaps(a: crate::edit::Range, b: crate::edit::Range) -> bool {
+    let key = |p: crate::edit::Position| (p.line, p.character);
+    key(a.start) <= key(b.end) && key(b.start) <= key(a.end)
+}
+
+/// Where a parent class is declared.
+enum Parent {
+    /// Inside the project: its file, text, symbol tree and the class's own symbol.
+    Here(PathBuf, String, Value, Value),
+    /// Outside: its file and the range the server gave for the class.
+    Outside(PathBuf, crate::edit::Range),
+    Missing,
+}
+
+/// The class hierarchy walk of a PHP method rename (§3.7): every method in another
+/// class that overrides or implements the renamed one must be among its references,
+/// or the two would end with different names for one method. Intelephense lists the
+/// overriding methods among the references of the method; the classes are found
+/// through the references of the class's name (`extends` lines) and `definition`.
+struct PhpWalk<'a> {
+    root: &'a Path,
+    language: Lang,
+    client: Arc<Client>,
+    encoding: &'a str,
+    old: &'a str,
+    marked: Vec<(PathBuf, crate::edit::Range)>,
+    deadline: Instant,
+    classes: usize,
+}
+
+impl PhpWalk<'_> {
+    fn refuse(&self, why: String) -> String {
+        format!("not renamed: {why}; nothing was changed")
+    }
+    fn shows(&self, path: &Path, range: crate::edit::Range) -> String {
+        let line = range.start.line + 1;
+        inside_root(self.root, path).map_or_else(
+            || format!("{}:{line}", path.display()),
+            |rel| format!("{rel}:{line}"),
+        )
+    }
+    /// The lines the answer gets for a method: what was checked, and what was not.
+    fn hierarchy(
+        &mut self,
+        tools: &Tools,
+        file: &Path,
+        tree: &[Value],
+        selected: &Found,
+    ) -> Result<Vec<String>, String> {
+        let Some((class_path, _)) = selected.path.rsplit_once('/') else {
+            return Ok(vec![
+                "overrides in other classes not checked: the method is in no class".into(),
+            ]);
+        };
+        let mut notes = Vec::new();
+        let Some((class, _, _)) = php_locate(tree, &mut Vec::new(), class_path) else {
+            return Ok(vec![
+                "overrides in other classes not checked: the class is not in the symbol tree"
+                    .into(),
+            ]);
+        };
+        if kind(number(class.get("kind"))) == "module" {
+            // Intelephense reports a trait as a module; the classes using it are not listed.
+            notes.push(format!(
+                "overrides in other classes not checked: {} is a trait",
+                class.str_at("name").unwrap_or("?")
+            ));
+            return Ok(notes);
+        }
+        let (_, text) = crate::edit::read_source(file).map_err(|e| e.to_string())?;
+        let mut above = 0;
+        self.up(
+            tools,
+            file,
+            &text,
+            class,
+            0,
+            &mut Vec::new(),
+            &mut above,
+            &mut notes,
+        )?;
+        self.down(tools, file, class, &mut Vec::new(), &mut notes)?;
+        let below = self.classes;
+        let implementations = self.implementations(file, selected)?;
+        let how = if self
+            .client
+            .implementation_provider
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            "through textDocument/implementation and the references of each class's name"
+        } else {
+            "through the references of each class's name; the server offers no implementation request"
+        };
+        notes.insert(
+                0,
+                format!(
+                    "overrides in other classes: {above} above and {below} below checked {how}{implementations}; a class the server did not index is not seen"
+                ),
+            );
+        Ok(notes)
+    }
+    /// A file's text and symbol tree, opened in its server.
+    fn symbols(&mut self, tools: &Tools, file: &Path) -> Result<(String, Value), String> {
+        let (_, text) = crate::edit::read_source(file).map_err(|e| e.to_string())?;
+        let (server, _) = server_root(file, self.root, self.language);
+        let client = tools.open_symbols(&server, self.language, file, &text, self.deadline)?;
+        client.sync_open().map_err(|e| e.to_string())?;
+        client.open(file, &text).map_err(|e| e.to_string())?;
+        let tree = client
+            .symbols(file, self.deadline)
+            .map_err(|e| e.to_string())?;
+        Ok((text, normalize_symbols(tree, self.language)))
+    }
+    /// Where the class-like named at `position` of `file` is declared:
+    /// `textDocument/definition`, then `workspace/symbol` for the exact name.
+    fn resolve(
+        &mut self,
+        tools: &Tools,
+        file: &Path,
+        position: &Value,
+        name: &str,
+    ) -> Result<Parent, String> {
+        let timeout = self.deadline.saturating_duration_since(Instant::now());
+        let mut found = self
+            .client
+            .request(
+                "textDocument/definition",
+                crate::lsp::obj(vec![
+                    (
+                        "textDocument",
+                        crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(file)))]),
+                    ),
+                    ("position", position.clone()),
+                ]),
+                timeout,
+            )
+            .ok()
+            .map(|result| php_locations(&result))
+            .unwrap_or_default()
+            .into_iter()
+            .next();
+        if found.is_none() {
+            let bare = name.trim_start_matches('\\');
+            let query = bare.rsplit('\\').next().unwrap_or(bare);
+            if let Ok(items) = self.client.request(
+                "workspace/symbol",
+                crate::lsp::obj(vec![("query", crate::lsp::s(query))]),
+                timeout,
+            ) && let Some(hit) = items.as_array().and_then(|items| {
+                items.iter().find(|item| {
+                    item.str_at("name")
+                        .is_some_and(|n| n.eq_ignore_ascii_case(bare))
+                        && crate::php::class_like(kind(number(item.get("kind"))))
+                })
+            }) && let Some(location) = hit.get("location")
+            {
+                found = php_location(location);
+            }
+        }
+        let Some((path, range)) = found else {
+            return Ok(Parent::Missing);
+        };
+        if inside_root(self.root, &path).is_none() {
+            return Ok(Parent::Outside(path, range));
+        }
+        let (text, tree) = self.symbols(tools, &path)?;
+        let key = |p: crate::edit::Position| (p.line, p.character);
+        let target = range.start;
+        let Some(symbol) = php_find_class(tree.as_array().unwrap_or(&[]), &|symbol| {
+            symbol
+                .get("range")
+                .and_then(lsp_range)
+                .is_some_and(|r| key(r.start) <= key(target) && key(target) <= key(r.end))
+        })
+        .cloned() else {
+            return Ok(Parent::Missing);
+        };
+        Ok(Parent::Here(path, text, tree, symbol))
+    }
+    /// Upward: every parent the class names must not declare the method unrenamed.
+    #[allow(clippy::too_many_arguments)]
+    fn up(
+        &mut self,
+        tools: &Tools,
+        file: &Path,
+        text: &str,
+        class: &Value,
+        depth: usize,
+        visited: &mut Vec<(PathBuf, u64, u64)>,
+        count: &mut usize,
+        notes: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let old = self.old;
+        let Some(selection) = class.get("selectionRange").and_then(lsp_range) else {
+            return Ok(());
+        };
+        let key = (
+            file.to_path_buf(),
+            selection.start.line,
+            selection.start.character,
+        );
+        if depth > 8 || visited.contains(&key) {
+            return Ok(());
+        }
+        visited.push(key);
+        let (_, sel_end) = crate::edit::range_bytes(text, selection, self.encoding)
+            .map_err(|e| self.refuse(format!("{}: {e}", relative(self.root, file))))?;
+        let clause_end = text[sel_end..]
+            .find('{')
+            .map_or(text.len(), |at| sel_end + at)
+            .min(sel_end + 4000);
+        let class_name = class.str_at("name").unwrap_or("?").to_owned();
+        for (parent, offset) in crate::php::declaration_parents(&text[sel_end..clause_end]) {
+            let Some(position) = crate::edit::byte_position(text, sel_end + offset, self.encoding)
+            else {
+                continue;
+            };
+            let position = crate::lsp::obj(vec![
+                ("line", Value::Num(position.line as f64)),
+                ("character", Value::Num(position.character as f64)),
+            ]);
+            match self.resolve(tools, file, &position, &parent)? {
+                Parent::Here(pfile, ptext, _ptree, psymbol) => {
+                    let pname = psymbol.str_at("name").unwrap_or(&parent).to_owned();
+                    if let Some(member) = crate::php::member(&psymbol, self.old) {
+                        let known = member
+                            .get("selectionRange")
+                            .and_then(lsp_range)
+                            .is_some_and(|sel| {
+                                self.marked
+                                    .iter()
+                                    .any(|(p, r)| *p == pfile && r.start == sel.start)
+                            });
+                        if !known {
+                            return Err(self.refuse(format!(
+                                    "{pname}::{old} ({}) is overridden or implemented by {class_name}::{old} and is not among the references; renaming one would leave the other with the old name",
+                                    member
+                                        .get("selectionRange")
+                                        .and_then(lsp_range)
+                                        .map(|sel| self.shows(&pfile, sel))
+                                        .unwrap_or_else(|| relative(self.root, &pfile))
+                                )));
+                        }
+                    }
+                    *count += 1;
+                    self.up(
+                        tools,
+                        &pfile,
+                        &ptext,
+                        &psymbol,
+                        depth + 1,
+                        visited,
+                        count,
+                        notes,
+                    )?;
+                }
+                Parent::Outside(pfile, range) => {
+                    // The server gives no symbols for a file outside the project: its text says
+                    // whether the parent declares the method.
+                    let body = crate::edit::read_source(&pfile).ok().and_then(|(_, text)| {
+                        crate::edit::range_bytes(&text, range, self.encoding)
+                            .map(|(a, b)| text[a..b].to_owned())
+                            .ok()
+                    });
+                    if let Some(line) = body
+                        .as_deref()
+                        .and_then(|b| crate::php::declares_method(b, self.old))
+                    {
+                        return Err(self.refuse(format!(
+                                "{parent} ({}:{line}) is outside the project and declares {old}, which {class_name} overrides; renaming one would leave the other with the old name",
+                                relative(self.root, &pfile)
+                            )));
+                    }
+                    notes.push(format!(
+                        "overrides above {parent} not checked: {} is outside the project",
+                        self.shows(&pfile, range)
+                    ));
+                }
+                Parent::Missing => notes.push(format!(
+                    "overrides above {parent} not checked: the class was not found"
+                )),
+            }
+        }
+        Ok(())
+    }
+    /// Downward: the classes that extend or implement the class, through the references
+    /// of its name, and theirs.
+    fn down(
+        &mut self,
+        tools: &Tools,
+        file: &Path,
+        class: &Value,
+        visited: &mut Vec<(PathBuf, u64, u64)>,
+        notes: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let old = self.old;
+        let Some(selection) = class.get("selectionRange").and_then(lsp_range) else {
+            return Ok(());
+        };
+        let key = (
+            file.to_path_buf(),
+            selection.start.line,
+            selection.start.character,
+        );
+        if visited.contains(&key) {
+            return Ok(());
+        }
+        visited.push(key);
+        let position = class
+            .get("selectionRange")
+            .and_then(|r| r.get("start"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let class_name = class.str_at("name").unwrap_or("?").to_owned();
+        let Ok(result) = self.client.references(file, position, self.deadline, true) else {
+            notes.push(format!(
+                    "overrides below {class_name} not checked: the references of the class were not answered"
+                ));
+            return Ok(());
+        };
+        for (path, range) in php_locations(&result) {
+            if inside_root(self.root, &path).is_none() {
+                continue;
+            }
+            let Ok((_, text)) = crate::edit::read_source(&path) else {
+                continue;
+            };
+            let Ok((a, _)) = crate::edit::range_bytes(&text, range, self.encoding) else {
+                continue;
+            };
+            let Some(child) = crate::php::child_declaration(&text, a) else {
+                continue;
+            };
+            let Ok((_, tree)) = self.symbols(tools, &path) else {
+                continue;
+            };
+            let Some(symbol) = php_find_class(tree.as_array().unwrap_or(&[]), &|symbol| {
+                symbol
+                    .str_at("name")
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&child))
+            }) else {
+                continue;
+            };
+            if self.classes >= 24 {
+                notes.push(
+                        "overrides in classes further below not checked: more than 24 classes extend this one"
+                            .into(),
+                    );
+                return Ok(());
+            }
+            self.classes += 1;
+            if let Some(member) = crate::php::member(symbol, self.old)
+                && let Some(sel) = member.get("selectionRange").and_then(lsp_range)
+                && !self
+                    .marked
+                    .iter()
+                    .any(|(p, r)| *p == path && r.start == sel.start)
+            {
+                return Err(self.refuse(format!(
+                        "{child}::{old} ({}) overrides or implements {class_name}::{old} and is not among the references; renaming one would leave the other with the old name",
+                        self.shows(&path, sel)
+                    )));
+            }
+            self.down(tools, &path, symbol, visited, notes)?;
+        }
+        Ok(())
+    }
+    /// `textDocument/implementation`, where the server offers it: every method it
+    /// names must be among the references too.
+    fn implementations(&mut self, file: &Path, selected: &Found) -> Result<String, String> {
+        if !self
+            .client
+            .implementation_provider
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(String::new());
+        }
+        let timeout = self.deadline.saturating_duration_since(Instant::now());
+        let Ok(result) = self.client.request(
+            "textDocument/implementation",
+            crate::lsp::obj(vec![
+                (
+                    "textDocument",
+                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(file)))]),
+                ),
+                ("position", selected.position.clone()),
+            ]),
+            timeout,
+        ) else {
+            return Ok("; implementation was not answered".into());
+        };
+        let locations = php_locations(&result);
+        for (path, range) in &locations {
+            if !self
+                .marked
+                .iter()
+                .any(|(p, r)| p == path && php_overlaps(*r, *range))
+            {
+                return Err(self.refuse(format!(
+                        "{} implements or overrides this method and is not among the references; renaming one would leave the other with the old name",
+                        self.shows(path, *range)
+                    )));
+            }
+        }
+        Ok(format!(
+            ", {n} through textDocument/implementation",
+            n = locations.len()
+        )
+        .replace(", 0 through textDocument/implementation", ""))
+    }
+}
+
 fn rename_files(
     root: &Path,
     client: &Client,
     result: &Value,
     encoding: &str,
+    planned: Option<&BTreeMap<PathBuf, String>>,
 ) -> Result<Vec<RenameFile>, String> {
     let mut entries: Vec<(&str, Option<u64>, &[Value])> = Vec::new();
     if let Some(changes) = result.get("documentChanges").and_then(Value::as_array) {
@@ -2817,6 +4833,14 @@ fn rename_files(
             if crate::edit::fingerprint(&file).map_err(|e| fail(&e))? != fingerprint {
                 return Err(fail("file changed while reading"));
             }
+            // Ranges tocapu worked out itself hold for the text it read then.
+            if let Some(texts) = planned
+                && texts
+                    .get(&file)
+                    .is_none_or(|t| t.strip_prefix('\u{feff}').unwrap_or(t) != text)
+            {
+                return Err(fail("file changed during the rename; call again"));
+            }
             grouped.insert(
                 file.clone(),
                 RenameFile {
@@ -2878,21 +4902,20 @@ fn strict_rename_range(value: &Value) -> Option<crate::edit::Range> {
     })
 }
 
+/// How many of a rename's files get diagnostics before and after the writes (§3.7 steps 6
+/// and 7); the declaring file and the headers first.
+const DIAGNOSTICS_FILES: usize = 20;
+/// What those diagnostics may take together. A file whose state was not had by then is
+/// reported as not checked, never as clean, and the writes are complete either way.
+const DIAGNOSTICS_BUDGET: Duration = Duration::from_secs(10);
+
 fn rename_diagnostics(
     language: Lang,
     files: &[RenameFile],
+    attempted: &[bool],
     before: &[Option<Vec<Value>>],
     after: &[Option<Vec<Value>>],
 ) -> String {
-    if files.len() > 20 || before.iter().any(Option::is_none) {
-        return "diagnostics skipped: the state before the edit was not available in time".into();
-    }
-    if after.len() != files.len() || after.iter().any(Option::is_none) {
-        return format!(
-            "diagnostics not ready ({}); call diagnostics",
-            language.display()
-        );
-    }
     let label = if language == Lang::Vue {
         "typescript-language-server + @vue/typescript-plugin"
     } else if language == Lang::Rust {
@@ -2900,11 +4923,69 @@ fn rename_diagnostics(
     } else {
         language.display()
     };
+    if files.is_empty() {
+        return format!("no new errors ({label})");
+    }
+    // A file counts as checked only with its state before and after the writes.
+    let checked: Vec<usize> = (0..files.len().min(before.len()).min(after.len()))
+        .filter(|&i| before[i].is_some() && after[i].is_some())
+        .collect();
+    // The others: those whose diagnostics were asked for and not had in time, and those
+    // beyond the limit. Neither is claimed clean.
+    let unchecked = |timed_out: bool| -> Vec<&RenameFile> {
+        (0..files.len())
+            .filter(|i| !checked.contains(i) && attempted.get(*i) == Some(&timed_out))
+            .map(|i| &files[i])
+            .collect()
+    };
+    let describe = |unchecked: &[&RenameFile], why: String| -> Option<String> {
+        (!unchecked.is_empty()).then(|| {
+            let names = unchecked
+                .iter()
+                .take(8)
+                .map(|f| f.rel.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let more = if unchecked.len() > 8 {
+                format!(" · … {} more", unchecked.len() - 8)
+            } else {
+                String::new()
+            };
+            format!(
+                "diagnostics of {} {} not checked ({why}): {names}{more}; call diagnostics",
+                unchecked.len(),
+                if unchecked.len() == 1 {
+                    "file was"
+                } else {
+                    "files were"
+                }
+            )
+        })
+    };
+    let not_checked: Vec<String> = [
+        describe(
+            &unchecked(true),
+            format!(
+                "the {} s for diagnostics ran out",
+                DIAGNOSTICS_BUDGET.as_secs()
+            ),
+        ),
+        describe(
+            &unchecked(false),
+            format!("a rename checks at most {DIAGNOSTICS_FILES} files"),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if checked.is_empty() {
+        return not_checked.join("\n  ");
+    }
     let mut lines = Vec::new();
-    for ((f, b), a) in files.iter().zip(before).zip(after) {
+    for &i in &checked {
         for error in new_errors(
-            b.as_deref().unwrap_or(&[]),
-            a.as_deref().unwrap_or(&[]),
+            before[i].as_deref().unwrap_or(&[]),
+            after[i].as_deref().unwrap_or(&[]),
             None,
         ) {
             let line = number(
@@ -2919,15 +5000,20 @@ fn rename_diagnostics(
                 .lines()
                 .next()
                 .unwrap_or("");
-            lines.push(format!("  {}:{line}: {message}", f.rel));
+            lines.push(format!("  {}:{line}: {message}", files[i].rel));
         }
     }
-    if lines.is_empty() {
-        format!("no new errors ({label})")
+    let mut output = if lines.is_empty() {
+        format!(
+            "no new errors in {} {} ({label})",
+            checked.len(),
+            if checked.len() == 1 { "file" } else { "files" }
+        )
     } else {
         format!(
-            "{} new errors ({label}):\n{}",
+            "{} new error{} ({label}):\n{}",
             lines.len(),
+            if lines.len() == 1 { "" } else { "s" },
             lines
                 .iter()
                 .take(10)
@@ -2935,7 +5021,12 @@ fn rename_diagnostics(
                 .collect::<Vec<_>>()
                 .join("\n")
         )
+    };
+    if !not_checked.is_empty() {
+        output.push_str("\n  ");
+        output.push_str(&not_checked.join("\n  "));
     }
+    output
 }
 
 #[derive(Debug)]
@@ -2956,6 +5047,18 @@ struct Found {
     encoding: String,
     span: Option<SymbolSpan>,
 }
+/// Whether `location` is the declaration itself: in `declaring`, its range around the
+/// selection. Asked for with the references for PHP and left out of them.
+fn is_declaration(location: &Value, declaring: &Path, selection: crate::edit::Range) -> bool {
+    location
+        .str_at("uri")
+        .and_then(crate::lsp::decode_file_uri)
+        .is_some_and(|path| path == declaring)
+        && location
+            .get("range")
+            .and_then(lsp_range)
+            .is_some_and(|range| crate::php::encloses(range, selection))
+}
 fn lsp_position(value: &Value) -> Option<crate::edit::Position> {
     value.get("character")?;
     Some(crate::edit::Position {
@@ -2963,7 +5066,7 @@ fn lsp_position(value: &Value) -> Option<crate::edit::Position> {
         character: number(value.get("character")),
     })
 }
-fn lsp_range(value: &Value) -> Option<crate::edit::Range> {
+pub(crate) fn lsp_range(value: &Value) -> Option<crate::edit::Range> {
     Some(crate::edit::Range {
         start: lsp_position(value.get("start")?)?,
         end: lsp_position(value.get("end")?)?,
@@ -3009,12 +5112,110 @@ fn select_candidate<'a>(
 mod references_tests {
     use super::*;
     #[test]
+    fn intelephense_stored_must_be_current() {
+        let file = Path::new("/p/a.php");
+        let mut st = State::default();
+        let now = Instant::now();
+        let items = crate::json::parse(r#"[{"message":"x","severity":1}]"#).unwrap();
+        let items = items.as_array().map(<[Value]>::to_vec).unwrap();
+        // Nothing pushed.
+        assert!(stored_current(now, &st, file).is_none());
+        st.diagnostic_push_at.insert(file.to_path_buf(), now);
+        st.diagnostics.insert(file.to_path_buf(), items.clone());
+        st.diagnosed_with.insert(file.to_path_buf(), st.definitions);
+        assert_eq!(stored_current(now, &st, file), Some(items.clone()));
+        // Diagnosed before the text was sent.
+        assert!(stored_current(now + Duration::from_secs(1), &st, file).is_none());
+        // A text, file change or symbol re-read came after the push: names may have moved.
+        st.definitions += 1;
+        assert!(stored_current(now, &st, file).is_none());
+        // The push after that stands for the new texts.
+        st.diagnosed_with.insert(file.to_path_buf(), st.definitions);
+        assert_eq!(stored_current(now, &st, file), Some(items));
+    }
+    #[test]
     fn rename_diagnostic_states() {
         assert_eq!(
-            rename_diagnostics(Lang::Go, &[], &[], &[]),
+            rename_diagnostics(Lang::Go, &[], &[], &[], &[]),
             "no new errors (gopls)"
         );
-        assert!(rename_diagnostics(Lang::Go, &[], &[None], &[]).starts_with("diagnostics skipped"));
+        let file = |rel: &str| RenameFile {
+            file: PathBuf::from(rel),
+            rel: rel.to_owned(),
+            bom: false,
+            text: String::new(),
+            new_text: String::new(),
+            fingerprint: crate::edit::Fingerprint {
+                size: 0,
+                modified: std::time::SystemTime::UNIX_EPOCH,
+                hash: 0,
+            },
+            edits: Vec::new(),
+        };
+        let files = vec![file("a.php"), file("b.php"), file("c.php")];
+        let clean = || Some(Vec::new());
+        let all = &[true, true, true];
+        // Every file with both states: no word of files not checked.
+        assert_eq!(
+            rename_diagnostics(
+                Lang::Php,
+                &files,
+                all,
+                &[clean(), clean(), clean()],
+                &[clean(), clean(), clean()]
+            ),
+            "no new errors in 3 files (intelephense)"
+        );
+        // A file whose state before or after was not had in time is counted, not claimed clean.
+        assert_eq!(
+            rename_diagnostics(
+                Lang::Php,
+                &files,
+                all,
+                &[clean(), None, clean()],
+                &[clean(), clean(), None]
+            ),
+            "no new errors in 1 file (intelephense)\n  diagnostics of 2 files were not checked (the 10 s for diagnostics ran out): b.php · c.php; call diagnostics"
+        );
+        // A file beyond the limit of files checked is said so, apart from the timed-out ones.
+        assert_eq!(
+            rename_diagnostics(
+                Lang::Php,
+                &files,
+                &[true, true, false],
+                &[clean(), None, None],
+                &[clean(), clean(), None]
+            ),
+            "no new errors in 1 file (intelephense)\n  diagnostics of 1 file was not checked (the 10 s for diagnostics ran out): b.php; call diagnostics\n  diagnostics of 1 file was not checked (a rename checks at most 20 files): c.php; call diagnostics"
+        );
+        // None had: no "no new errors" at all.
+        let text = rename_diagnostics(
+            Lang::Php,
+            &files,
+            all,
+            &[None, None, clean()],
+            &[None, None, None],
+        );
+        assert_eq!(
+            text,
+            "diagnostics of 3 files were not checked (the 10 s for diagnostics ran out): a.php · b.php · c.php; call diagnostics"
+        );
+        // A new error is listed with its file and line, only for the files checked.
+        let error = crate::json::parse(
+            r#"{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":1}},"message":"Undefined","severity":1}"#,
+        )
+        .unwrap();
+        let text = rename_diagnostics(
+            Lang::Php,
+            &files,
+            all,
+            &[clean(), None, clean()],
+            &[Some(vec![error]), None, clean()],
+        );
+        assert_eq!(
+            text,
+            "1 new error (intelephense):\n  a.php:5: Undefined\n  diagnostics of 1 file was not checked (the 10 s for diagnostics ran out): b.php; call diagnostics"
+        );
     }
     #[test]
     fn rename_ranges_require_nonnegative_integers() {
@@ -3589,6 +5790,9 @@ fn files_word(language: Lang) -> &'static str {
         Lang::Cpp => "C/C++",
         Lang::Kotlin => "Kotlin",
         Lang::Swift => "Swift",
+        Lang::Php => "PHP",
+        Lang::Dart => "Dart",
+        Lang::Bash => "Shell",
     }
 }
 
@@ -3614,6 +5818,11 @@ fn matches_path(path: &[&str], pattern: &str, substring: bool) -> bool {
     {
         return false;
     }
+    // Intelephense names a variable, parameter or property `$name`; `name` names it too,
+    // while `$name` names only the variable.
+    let same = |name: &str, part: &str| {
+        name == part || (!part.starts_with('$') && name.strip_prefix('$') == Some(part))
+    };
     let start = path.len() - parts.len();
     parts.iter().enumerate().all(|(i, part)| {
         let Some(name) = path.get(start + i) else {
@@ -3625,12 +5834,12 @@ fn matches_path(path: &[&str], pattern: &str, substring: bool) -> bool {
             } else {
                 // sourcekit-lsp names a Swift function with its argument labels,
                 // `canRetry(attempt:)`; a bare `canRetry` names it too.
-                name == part
+                same(name, part)
                     || (!part.contains('(')
                         && name.split_once('(').is_some_and(|(base, _)| base == *part))
             }
         } else {
-            name == part || impl_target(name).as_deref() == Some(*part)
+            same(name, part) || impl_target(name).as_deref() == Some(*part)
         }
     })
 }
@@ -3745,6 +5954,7 @@ pub fn probe(file: &str, project: Option<PathBuf>, home: PathBuf) -> Result<(), 
         Lang::Rust,
         Instant::now() + Duration::from_secs(45),
         crate::lang::locate(Lang::Rust, &server, &root, &home)?,
+        None,
         &AtomicBool::new(false),
     )
     .map_err(|e| e.to_string())?;
@@ -4106,6 +6316,101 @@ mod tests {
     }
 
     #[test]
+    fn php_tree_lookup_and_locations() {
+        let tree = parse(
+            r#"[{"name":"Ns\\Sub","kind":3,"children":[{"name":"Foo","kind":5,"children":[{"name":"bar","kind":6},{"name":"$x","kind":13}]},{"name":"Qux","kind":11}]}]"#,
+        );
+        let tree = tree.as_array().unwrap();
+        let (found, siblings, above) =
+            php_locate(tree, &mut Vec::new(), r"Ns\Sub/Foo/bar").unwrap();
+        assert_eq!(found.str_at("name"), Some("bar"));
+        assert_eq!(siblings.len(), 2);
+        assert_eq!(above, [r"Ns\Sub", "Foo"]);
+        let (found, siblings, above) = php_locate(tree, &mut Vec::new(), r"Ns\Sub/Foo/$x").unwrap();
+        assert_eq!(found.str_at("name"), Some("$x"));
+        assert_eq!(siblings.len(), 2);
+        assert_eq!(above, [r"Ns\Sub", "Foo"]);
+        let (_, siblings, above) = php_locate(tree, &mut Vec::new(), r"Ns\Sub/Qux").unwrap();
+        assert_eq!(siblings.len(), 2);
+        assert_eq!(above, [r"Ns\Sub"]);
+        let (_, siblings, above) = php_locate(tree, &mut Vec::new(), r"Ns\Sub").unwrap();
+        assert_eq!(siblings.len(), 1);
+        assert!(above.is_empty());
+        assert!(php_locate(tree, &mut Vec::new(), r"Ns\Sub/Bar").is_none());
+        assert!(php_locate(tree, &mut Vec::new(), "Ns").is_none());
+        let class = php_find_class(tree, &|s| s.str_at("name") == Some("Qux")).unwrap();
+        assert_eq!(number(class.get("kind")), 11);
+        assert!(php_find_class(tree, &|s| s.str_at("name") == Some("bar")).is_none());
+        assert!(php_find_class(tree, &|s| s.str_at("name") == Some("Nope")).is_none());
+        let one = parse(
+            r#"{"uri":"file:///p/src/A.php","range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}}}"#,
+        );
+        assert_eq!(php_locations(&one).len(), 1);
+        let many = parse(
+            r#"[{"uri":"file:///p/src/A.php","range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}}}]"#,
+        );
+        assert_eq!(php_locations(&many).len(), 1);
+        assert!(php_locations(&Value::Null).is_empty());
+        assert!(php_locations(&parse(r#"{"uri":"mailto:x"}"#)).is_empty());
+        let range = lsp_range(&range_value(crate::edit::Range {
+            start: crate::edit::Position {
+                line: 3,
+                character: 4,
+            },
+            end: crate::edit::Position {
+                line: 3,
+                character: 9,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            range,
+            crate::edit::Range {
+                start: crate::edit::Position {
+                    line: 3,
+                    character: 4
+                },
+                end: crate::edit::Position {
+                    line: 3,
+                    character: 9
+                },
+            }
+        );
+        let a = crate::edit::Range {
+            start: crate::edit::Position {
+                line: 1,
+                character: 0,
+            },
+            end: crate::edit::Position {
+                line: 1,
+                character: 5,
+            },
+        };
+        let b = crate::edit::Range {
+            start: crate::edit::Position {
+                line: 1,
+                character: 5,
+            },
+            end: crate::edit::Position {
+                line: 2,
+                character: 0,
+            },
+        };
+        let c = crate::edit::Range {
+            start: crate::edit::Position {
+                line: 2,
+                character: 1,
+            },
+            end: crate::edit::Position {
+                line: 2,
+                character: 4,
+            },
+        };
+        assert!(php_overlaps(a, b) && php_overlaps(b, a));
+        assert!(!php_overlaps(a, c) && !php_overlaps(c, a));
+    }
+
+    #[test]
     fn name_path_patterns() {
         assert!(matches_path(
             &["outer", "impl<T> Trait for Foo<T>", "hi"],
@@ -4127,6 +6432,16 @@ mod tests {
         assert!(matches_path(&swift, "canRetry(attempt:)", false));
         assert!(!matches_path(&swift, "canRetry(other:)", false));
         assert!(!matches_path(&swift, "can", false));
+        // Intelephense names a property `$punctuation`; either spelling finds it.
+        let php = ["Sample", "Greeting", "$punctuation"];
+        assert!(matches_path(&php, "$punctuation", false));
+        assert!(matches_path(&php, "punctuation", false));
+        assert!(matches_path(&php, "Greeting/punctuation", false));
+        assert!(matches_path(&php, "/Sample/Greeting/$punctuation", false));
+        assert!(!matches_path(&php, "Greeting", false));
+        let method = ["Sample", "Greeting", "punctuation"];
+        assert!(matches_path(&method, "punctuation", false));
+        assert!(!matches_path(&method, "$punctuation", false));
     }
 
     #[test]
@@ -4297,6 +6612,495 @@ mod tests {
     }
 
     #[test]
+    fn project_files_are_read_as_regular_files_below_the_root() {
+        let t = Temp::new();
+        let root = t.0.join("project");
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("lib/a.php"), "<?php echo 1;").unwrap();
+        std::fs::write(outside.join("secret.php"), "<?php echo 2;").unwrap();
+        assert_eq!(
+            project_text(&root, &root.join("lib/a.php")).unwrap(),
+            "<?php echo 1;"
+        );
+        // Through `..` it is the same file.
+        assert!(project_text(&root, &root.join("lib/../lib/a.php")).is_ok());
+        // Outside the root, a folder, and a file that is not UTF-8.
+        let err = |p: &Path| project_text(&root, p).unwrap_err();
+        assert!(err(&outside.join("secret.php")).contains("outside the project root"));
+        assert!(err(&root.join("lib")).contains("not a regular file"));
+        std::fs::write(root.join("lib/binary.php"), [0xff, 0xfe, b'a']).unwrap();
+        assert!(err(&root.join("lib/binary.php")).contains("cannot be read"));
+        // A file past the limit is refused before anything of it is read.
+        let big = root.join("lib/big.php");
+        std::fs::write(&big, vec![b'a'; READ_LIMIT as usize + 1]).unwrap();
+        assert!(err(&big).contains("larger than 8 MB"));
+        std::fs::write(&big, "small again").unwrap();
+        assert_eq!(project_text(&root, &big).unwrap(), "small again");
+        // A link is not read, wherever it points: to a file of the project, to one outside,
+        // or to nothing. Neither is a link to a folder.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("lib/a.php"), root.join("lib/link.php")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.php"), root.join("lib/escape.php"))
+                .unwrap();
+            std::os::unix::fs::symlink(root.join("lib/gone.php"), root.join("lib/dangling.php"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("lib/elsewhere")).unwrap();
+            for name in ["link.php", "escape.php", "dangling.php", "elsewhere"] {
+                let why = err(&root.join("lib").join(name));
+                assert!(why.contains("nothing was read"), "{name}: {why}");
+                assert!(!why.contains("<?php"), "{name}: {why}");
+            }
+        }
+        // A root reached through a link is the same root.
+        #[cfg(unix)]
+        {
+            let link = t.0.join("project-link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(project_text(&link, &link.join("lib/a.php")).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_declaration_is_not_a_reference() {
+        let location = |file: &Path, range: &str| {
+            parse(&format!(
+                r#"{{"uri":"{}","range":{range}}}"#,
+                crate::lsp::uri(file)
+            ))
+        };
+        let selection = crate::edit::Range {
+            start: crate::edit::Position {
+                line: 3,
+                character: 12,
+            },
+            end: crate::edit::Position {
+                line: 3,
+                character: 15,
+            },
+        };
+        let file = Path::new("/p/a.php");
+        // The name in `class Foo`: the declaration.
+        assert!(is_declaration(
+            &location(
+                file,
+                r#"{"start":{"line":3,"character":12},"end":{"line":3,"character":15}}"#
+            ),
+            file,
+            selection
+        ));
+        // A range around it (the whole `class Foo {}`) is the declaration too.
+        assert!(is_declaration(
+            &location(
+                file,
+                r#"{"start":{"line":3,"character":0},"end":{"line":9,"character":1}}"#
+            ),
+            file,
+            selection
+        ));
+        // A use in the same file, or the same lines in another file, is a reference.
+        assert!(!is_declaration(
+            &location(
+                file,
+                r#"{"start":{"line":0,"character":7},"end":{"line":0,"character":10}}"#
+            ),
+            file,
+            selection
+        ));
+        assert!(!is_declaration(
+            &location(
+                Path::new("/p/b.php"),
+                r#"{"start":{"line":3,"character":12},"end":{"line":3,"character":15}}"#
+            ),
+            file,
+            selection
+        ));
+    }
+
+    #[test]
+    fn leftover_names_after_a_rename() {
+        assert!(has_word(
+            "  .animation(Animation.reducedFade, value: x)",
+            "Animation",
+            false
+        ));
+        assert!(has_word("// Animation, Theme", "Theme", false));
+        assert!(has_word("FooFoo Foo", "Foo", false));
+        assert!(!has_word("AnimationZz Animation_", "Animation", false));
+        assert!(!has_word("ThemeX", "Theme", false));
+        assert!(!has_word("", "Animation", false));
+        // Names are spelled without case in PHP only.
+        assert!(!has_word("// uses oldname", "OldName", false));
+        assert!(has_word("// uses OldName", "oldname", true));
+        assert!(has_word("$foo->Bar()", "bar", true));
+        assert!(!has_word("Foobar", "Foo", true));
+        assert!(has_word("Ünlü Ünlü", "Ünlü", true));
+
+        let t = Temp::new();
+        std::fs::create_dir_all(t.0.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(t.0.join("src")).unwrap();
+        std::fs::write(
+            t.0.join("a.swift"),
+            "// uses OldName
+let a = 1
+let b = OldName
+",
+        )
+        .unwrap();
+        std::fs::write(
+            t.0.join("b.swift"),
+            "let c = OldNameTwo
+",
+        )
+        .unwrap();
+        std::fs::write(t.0.join("c.txt"), "OldName\n").unwrap();
+        std::fs::write(t.0.join("node_modules/x/d.swift"), "OldName\n").unwrap();
+        std::fs::write(t.0.join("src/e.swift"), "/* OldName */\n").unwrap();
+        std::fs::write(t.0.join("src/f.php"), "<?php // oldname\n").unwrap();
+        std::fs::create_dir_all(t.0.join("config")).unwrap();
+        std::fs::create_dir_all(t.0.join("templates")).unwrap();
+        std::fs::create_dir_all(t.0.join("docs")).unwrap();
+        std::fs::create_dir_all(t.0.join("var/cache")).unwrap();
+        std::fs::write(t.0.join("config/services.yml"), "AppBundle\\OldName:\n").unwrap();
+        std::fs::write(t.0.join("templates/x.twig"), "{{ OldName }}\n").unwrap();
+        std::fs::write(t.0.join("docs/OldName.md"), "OldName\n").unwrap();
+        std::fs::write(t.0.join("var/cache/c.php"), "OldName\n").unwrap();
+        std::fs::write(t.0.join("composer.json"), "{}").unwrap();
+        std::fs::write(
+            t.0.join("src/big.yml"),
+            format!("{}\n", "a".repeat(8_000_001)),
+        )
+        .unwrap();
+        assert_eq!(
+            leftover_lines(&t.0, Lang::Swift, "OldName"),
+            [
+                ("a.swift".to_owned(), 1),
+                ("a.swift".to_owned(), 3),
+                ("src/e.swift".to_owned(), 1)
+            ]
+        );
+        assert!(leftover_lines(&t.0, Lang::Swift, "OldNameTwo").len() == 1);
+        assert!(leftover_lines(&t.0, Lang::Go, "OldName").is_empty());
+        // PHP: the templates and configuration files too, without case.
+        assert_eq!(
+            leftover_lines(&t.0, Lang::Php, "oldName"),
+            [
+                ("config/services.yml".to_owned(), 1),
+                ("src/f.php".to_owned(), 1),
+                ("templates/x.twig".to_owned(), 1)
+            ]
+        );
+        assert!(leftover_lines(&t.0, Lang::Php, "Nothing").is_empty());
+        assert_eq!(
+            format_leftovers(
+                Lang::Swift,
+                &leftover_lines(&t.0, Lang::Swift, "Nothing"),
+                false
+            ),
+            "no line that was searched still holds the old name as a whole word"
+        );
+        let note = format_leftovers(
+            Lang::Php,
+            &leftover_lines(&t.0, Lang::Php, "oldName"),
+            false,
+        );
+        assert_eq!(
+            note,
+            "old name still in 3 lines (comments, strings, YAML/XML/Twig/Neon configuration, or uses the server did not see): config/services.yml:1 · src/f.php:1 · templates/x.twig:1"
+        );
+        let many: Vec<(String, u64)> = (0..12).map(|i| ("a.swift".to_owned(), i)).collect();
+        assert!(format_leftovers(Lang::Go, &many, false).ends_with("a.swift:9 · and 2 more"));
+    }
+
+    #[test]
+    fn other_class_likes_of_a_file() {
+        let tree = parse(
+            r#"[{"name":"App","kind":3,"children":[{"name":"Foo","kind":5},{"name":"Bar","kind":11,"children":[{"name":"BAZ","kind":14}]},{"name":"Helper","kind":2},{"name":"E","kind":10},{"name":"PARSER","kind":14}]}]"#,
+        );
+        // Through namespaces, not inside another class-like; the renamed one is left out,
+        // with or without case.
+        assert_eq!(
+            other_class_likes(tree.as_array().unwrap(), "foo"),
+            vec!["Bar", "Helper", "E"]
+        );
+        assert_eq!(
+            other_class_likes(tree.as_array().unwrap(), "Bar"),
+            vec!["Foo", "Helper", "E"]
+        );
+        assert!(other_class_likes(&[], "Foo").is_empty());
+    }
+
+    #[test]
+    fn scan_finds_possible_uses_and_file_names() {
+        let t = Temp::new();
+        std::fs::create_dir_all(t.0.join("src")).unwrap();
+        std::fs::create_dir_all(t.0.join("var")).unwrap();
+        std::fs::create_dir_all(t.0.join("templates")).unwrap();
+        // A use of a method whose type the server could not know, a comment, a string.
+        std::fs::write(
+            t.0.join("src/a.php"),
+            "<?php\n$x = $this->getParser();\n$x->parse($data);\n// parse is gone\n$s = 'parse';\n",
+        )
+        .unwrap();
+        // A use the server resolved, which a rename edited: here, the new name.
+        std::fs::write(t.0.join("src/b.php"), "<?php\n$y->parseZz(1);\n").unwrap();
+        // A template and composer.json with the old class name and its file name.
+        std::fs::write(t.0.join("templates/x.twig"), "{{ UserResponse }}\n").unwrap();
+        std::fs::write(
+            t.0.join("composer.json"),
+            "{\"autoload\": {\"classmap\": [\"src/Http/UserResponse.php\"]}}\n",
+        )
+        .unwrap();
+        // A require in PHP code: both the class name and its file name.
+        std::fs::write(
+            t.0.join("src/c.php"),
+            "<?php\nrequire __DIR__ . '/UserResponse.php';\n",
+        )
+        .unwrap();
+        // Skipped folders and other file types.
+        std::fs::create_dir_all(t.0.join("var/cache")).unwrap();
+        std::fs::write(t.0.join("var/cache/d.php"), "<?php $x->parse(1);\n").unwrap();
+        std::fs::write(t.0.join("notes.txt"), "UserResponse.php\n").unwrap();
+
+        let scan = scan_names(&t.0, Lang::Php, "parse", Some("method"), None);
+        assert_eq!(
+            scan.uses
+                .iter()
+                .map(|u| (u.rel.as_str(), u.line))
+                .collect::<Vec<_>>(),
+            vec![("src/a.php", 3)]
+        );
+        assert_eq!(scan.uses[0].text, "$x->parse($data);");
+        let text = std::fs::read_to_string(t.0.join("src/a.php")).unwrap();
+        assert!(text[scan.uses[0].bytes[0]..].starts_with("parse("));
+        // The comment and the string are the other remaining names; the use is not.
+        assert_eq!(
+            scan.leftovers,
+            vec![("src/a.php".to_owned(), 4), ("src/a.php".to_owned(), 5)]
+        );
+        assert!(scan.file_lines.is_empty());
+
+        // Without a member to look for, every line with the name is a remaining name.
+        let scan = scan_names(&t.0, Lang::Php, "parse", None, None);
+        assert!(scan.uses.is_empty());
+        assert_eq!(scan.leftovers.len(), 3);
+        assert_eq!(leftover_lines(&t.0, Lang::Php, "parse").len(), 3);
+
+        // The old file name of a renamed class-like, before the other remaining names.
+        let scan = scan_names(
+            &t.0,
+            Lang::Php,
+            "UserResponse",
+            Some("method"),
+            Some("UserResponse.php"),
+        );
+        assert_eq!(
+            scan.file_lines,
+            vec![
+                ("composer.json".to_owned(), 1),
+                ("notes.txt".to_owned(), 1),
+                ("src/c.php".to_owned(), 2)
+            ]
+        );
+        // The require line holds the file name only: not among the other remaining names.
+        assert_eq!(scan.leftovers, vec![("templates/x.twig".to_owned(), 1)]);
+        // No member of that name: nothing to ask the server about.
+        assert!(scan.uses.is_empty());
+    }
+
+    #[test]
+    fn notes_for_possible_uses_and_file_names() {
+        let uses = vec![
+            (
+                "src/A.php".to_owned(),
+                216u64,
+                "$parser->parse($x);".to_owned(),
+            ),
+            ("src/B.php".to_owned(), 7u64, "Foo::parse(1);".to_owned()),
+        ];
+        assert_eq!(
+            format_possible_uses(&uses),
+            "possible uses left, the type is unknown (2 lines, not edited):\n  src/A.php:216  $parser->parse($x);\n  src/B.php:7  Foo::parse(1);"
+        );
+        assert_eq!(
+            format_possible_uses(&uses[..1]),
+            "possible uses left, the type is unknown (1 line, not edited):\n  src/A.php:216  $parser->parse($x);"
+        );
+        let many: Vec<(String, u64, String)> = (0..25)
+            .map(|i| ("a.php".to_owned(), i, "$x->parse();".to_owned()))
+            .collect();
+        let note = format_possible_uses(&many);
+        assert!(
+            note.ends_with("\n  a.php:19  $x->parse();\n  and 5 more"),
+            "{note}"
+        );
+        assert_eq!(note.lines().count(), USES_LISTED + 2);
+
+        assert_eq!(
+            format_file_lines(
+                "Old.php",
+                &[("a.php".to_owned(), 12u64), ("composer.json".to_owned(), 3)]
+            ),
+            "Old.php is still written in 2 lines (require, include, classmap, YAML, XML; not changed): a.php:12 · composer.json:3"
+        );
+        // A remaining-names line after lines listed apart says so.
+        assert_eq!(
+            format_leftovers(Lang::Php, &[], true),
+            "no other line that was searched still holds the old name as a whole word"
+        );
+        assert_eq!(
+            format_leftovers(Lang::Php, &[("a.php".to_owned(), 1)], true),
+            "old name still in 1 lines (comments, strings, YAML/XML/Twig/Neon configuration, or uses the server did not see): a.php:1"
+        );
+    }
+
+    #[test]
+    fn seen_state_follows_the_file() {
+        let t = Temp::new();
+        let from = t.0.join("Old.php");
+        let to = t.0.join("New.php");
+        let old_text = "<?php\nclass Old\n{\n    public function parse($x)\n    {\n        return $x;\n    }\n}\n";
+        let new_text = "<?php\nclass New\n{\n    public function parseZz($x)\n    {\n        return $x;\n    }\n}\n";
+        // The tree of the new file as the server gives it.
+        let tree = normalize_symbols(
+            parse(
+                r#"[{"name":"New","kind":5,"range":{"start":{"line":1,"character":0},"end":{"line":7,"character":1}},"selectionRange":{"start":{"line":1,"character":6},"end":{"line":1,"character":9}},"children":[{"name":"parseZz","kind":6,"range":{"start":{"line":3,"character":4},"end":{"line":6,"character":5}},"selectionRange":{"start":{"line":3,"character":20},"end":{"line":3,"character":28}}}]}]"#,
+            ),
+            Lang::Php,
+        );
+        let seen = Mutex::new(SeenSet::default());
+        // The class and the method were read under the old name.
+        {
+            let mut seen = lock(&seen);
+            seen.note(&from, crate::edit::line_span(old_text, 1, 7).unwrap());
+            seen.note(&from, crate::edit::line_span(old_text, 3, 6).unwrap());
+            seen.note(&from, "something else");
+        }
+        assert_eq!(
+            move_seen(
+                &seen,
+                &from,
+                &to,
+                old_text,
+                new_text,
+                tree.as_array().unwrap(),
+                Lang::Php,
+                "utf-16"
+            ),
+            2
+        );
+        {
+            let seen = lock(&seen);
+            assert!(seen.contains_symbol(&to, crate::edit::line_span(new_text, 1, 7).unwrap()));
+            assert!(seen.contains_symbol(&to, crate::edit::line_span(new_text, 3, 6).unwrap()));
+            // What was not read is not read now, and the old path keeps nothing.
+            assert!(!seen.contains_symbol(&to, "something else"));
+            assert!(!seen.contains_symbol(&from, crate::edit::line_span(old_text, 1, 7).unwrap()));
+            assert_eq!(seen.hashes.len(), 3);
+        }
+    }
+
+    #[test]
+    fn undo_puts_the_file_name_back() {
+        let t = Temp::new();
+        let from = t.0.join("Old.php");
+        let to = t.0.join("New.php");
+        let a = t.0.join("a.php");
+        std::fs::write(&a, "<?php new Old();\n").unwrap();
+        std::fs::write(&from, "<?php class Old {}\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let old_a = std::fs::read_to_string(&a).unwrap();
+        let old_from = std::fs::read_to_string(&from).unwrap();
+        let files = vec![
+            RenameFile {
+                file: a.clone(),
+                rel: "a.php".into(),
+                bom: false,
+                text: old_a.clone(),
+                new_text: "<?php new New();\n".into(),
+                fingerprint: crate::edit::fingerprint(&a).unwrap(),
+                edits: Vec::new(),
+            },
+            RenameFile {
+                file: from.clone(),
+                rel: "New.php".into(),
+                bom: false,
+                text: old_from.clone(),
+                new_text: "<?php class New {}\n".into(),
+                fingerprint: crate::edit::fingerprint(&from).unwrap(),
+                edits: Vec::new(),
+            },
+        ];
+        // What a rename did: both texts written, then the file renamed.
+        for f in &files {
+            let fingerprint = crate::edit::fingerprint(&f.file).unwrap();
+            crate::edit::write_atomic(&f.file, f.bom, &f.new_text, &fingerprint).unwrap();
+        }
+        std::fs::rename(&from, &to).unwrap();
+        assert!(to.exists() && !from.exists());
+        let moved = FileMove {
+            from: from.clone(),
+            to: to.clone(),
+            from_rel: "Old.php".into(),
+            to_rel: "New.php".into(),
+        };
+        let (restored, failed) = undo_rename(&files, &[0, 1], Some(&moved));
+        assert_eq!(restored, vec!["Old.php", "a.php"]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), old_a);
+        assert!(from.exists() && !to.exists());
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), old_from);
+        // The mode the file had is kept (a rename keeps it, and so does the way back).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&from).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        // A name that could not be put back (a folder stands there now): the file keeps its
+        // new text under its new name, the answer says so, and the other file is put back.
+        crate::edit::write_atomic(
+            &from,
+            false,
+            &files[1].new_text,
+            &crate::edit::fingerprint(&from).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        std::fs::create_dir_all(&from).unwrap();
+        let (restored, failed) = undo_rename(&files, &[0, 1], Some(&moved));
+        std::fs::remove_dir(&from).unwrap();
+        assert_eq!(restored, vec!["a.php"]);
+        assert_eq!(failed, vec!["Old.php (still at New.php)"]);
+        assert_eq!(
+            std::fs::read_to_string(&to).unwrap(),
+            "<?php class New {}\n"
+        );
+    }
+
+    #[test]
+    fn restore_notes_name_what_is_back() {
+        // Nothing to put back (the first write failed): no talk of a restore.
+        assert_eq!(restore_note(&[], &[]), "");
+        assert_eq!(
+            restore_note(&["Old.php".into(), "a.php".into()], &[]),
+            "; restored: Old.php, a.php"
+        );
+        assert_eq!(
+            restore_note(&["a.php".into()], &["Old.php (still at New.php)".into()]),
+            "; restored: a.php; could not restore: Old.php (still at New.php)"
+        );
+    }
+
+    #[test]
     fn language_roots_and_scan() {
         let t = Temp::new();
         let inner = t.0.join("inner");
@@ -4310,6 +7114,8 @@ mod tests {
         for (language, marker) in [
             (Lang::TypeScript, "package.json"),
             (Lang::Python, "pyproject.toml"),
+            (Lang::Php, "composer.json"),
+            (Lang::Dart, "pubspec.yaml"),
         ] {
             std::fs::write(inner.join(marker), "").unwrap();
             std::fs::write(t.0.join(marker), "").unwrap();
@@ -4319,6 +7125,13 @@ mod tests {
         std::fs::write(t.0.join("node_modules/a.py"), "").unwrap();
         assert!(scan_sources(&t.0, Lang::Python).is_empty());
         assert_eq!(scan_sources(&t.0, Lang::Go), vec![file]);
+        // Shell scripts have no project file: the walk ends at the git root, the project
+        // root here, and nothing counts as missing.
+        let script = t.0.join("scripts/a.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        assert_eq!(server_root(&script, &t.0, Lang::Bash), (t.0.clone(), false));
+        assert_eq!(scan_sources(&t.0, Lang::Bash), vec![script]);
     }
 
     #[test]
@@ -4367,6 +7180,21 @@ mod tests {
                 .len(),
             1
         );
+        let dart = normalize_symbols(
+            parse(
+                r#"[{"name":"Greeting","kind":5,"children":[{"name":"Greeting","kind":9},{"name":"named","kind":9},{"name":"render","kind":6}]}]"#,
+            ),
+            Lang::Dart,
+        );
+        let names: Vec<_> = dart.as_array().unwrap()[0]
+            .get("children")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.str_at("name"))
+            .collect();
+        assert_eq!(names, ["named", "render"]);
     }
 
     #[test]
@@ -4391,6 +7219,207 @@ mod tests {
         std::fs::write(t.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::write(worktree.join(".git"), "gitdir: elsewhere\n").unwrap();
         assert_eq!(server_root(&file, &t.0, Lang::Rust), (worktree, true));
+    }
+
+    #[test]
+    fn server_root_setup_and_requirements_do_not_bound_python() {
+        let t = Temp::new();
+        let tool = t.0.join("tools/audio");
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::create_dir_all(t.0.join("tests")).unwrap();
+        std::fs::create_dir(t.0.join(".git")).unwrap();
+        std::fs::write(t.0.join("tests/test_audio.py"), "").unwrap();
+        std::fs::write(tool.join("requirements.txt"), "").unwrap();
+        std::fs::write(tool.join("setup.py"), "").unwrap();
+        std::fs::write(tool.join("setup.cfg"), "").unwrap();
+        let file = tool.join("convert.py");
+        std::fs::write(&file, "").unwrap();
+        // setup.py, setup.cfg and requirements.txt do not bound a project: the git root is
+        // taken, not the tool folder, so the tests beside it are seen; the answer says the
+        // repository has no project file.
+        assert_eq!(server_root(&file, &t.0, Lang::Python), (t.0.clone(), true));
+        std::fs::write(tool.join("pyproject.toml"), "").unwrap();
+        assert_eq!(
+            server_root(&file, &t.0, Lang::Python),
+            (tool.clone(), false)
+        );
+        std::fs::write(t.0.join("pyrightconfig.json"), "").unwrap();
+        // The outermost of the two wins.
+        assert_eq!(server_root(&file, &t.0, Lang::Python), (t.0.clone(), false));
+        std::fs::remove_file(tool.join("pyproject.toml")).unwrap();
+        std::fs::remove_file(t.0.join("pyrightconfig.json")).unwrap();
+        // Without a git root the project root is the stop.
+        std::fs::remove_dir(t.0.join(".git")).unwrap();
+        assert_eq!(server_root(&file, &t.0, Lang::Python), (t.0.clone(), true));
+        // Above the session root nothing is looked at.
+        assert_eq!(
+            server_root(&file, &tool, Lang::Python),
+            (tool.clone(), true)
+        );
+    }
+
+    #[test]
+    fn the_scan_says_what_it_did_not_search() {
+        let t = Temp::new();
+        for dir in [
+            "internal/cache",
+            "var",
+            "node_modules/x",
+            "env",
+            "php/var",
+            ".git",
+        ] {
+            std::fs::create_dir_all(t.0.join(dir)).unwrap();
+            std::fs::write(t.0.join(dir).join("a.go"), "// oldName\n").unwrap();
+        }
+        std::fs::write(t.0.join("env/pyvenv.cfg"), "").unwrap();
+        std::fs::write(t.0.join("php/composer.json"), "{}").unwrap();
+        std::fs::write(t.0.join("latin.go"), b"// oldName \xe9\n").unwrap();
+        std::fs::write(t.0.join("latin.png"), b"\xe9").unwrap();
+        let scan = scan_names(&t.0, Lang::Go, "oldName", None, None);
+        assert_eq!(
+            scan.leftovers,
+            [
+                (relative(&t.0, &t.0.join("internal/cache/a.go")), 1),
+                (relative(&t.0, &t.0.join("var/a.go")), 1)
+            ]
+        );
+        assert_eq!(
+            scan.unread,
+            [
+                "env/".to_owned(),
+                "latin.go (not UTF-8, too large or not readable)".to_owned(),
+                "node_modules/".to_owned(),
+                format!("{}/", relative(&t.0, &t.0.join("php/var"))),
+            ]
+        );
+        assert_eq!(scan_sources(&t.0, Lang::Go).len(), 3);
+        assert_eq!(format_unread(&[]), None);
+        let many: Vec<_> = (0..10).map(|n| n.to_string()).collect();
+        assert_eq!(
+            format_unread(&many).unwrap(),
+            "not searched: 0 · 1 · 2 · 3 · 4 · 5 · 6 · 7 · and 2 more"
+        );
+    }
+
+    #[test]
+    fn a_long_line_is_shown_around_the_use() {
+        assert_eq!(shortened("$a->old();", 4), "$a->old();");
+        let line = format!("{}->old();{}", "é".repeat(5000), "x".repeat(5000));
+        let shown = shortened(&line, 10_002);
+        assert_eq!(shown.chars().count(), 202);
+        assert!(shown.starts_with('…') && shown.ends_with('…') && shown.contains("->old()"));
+        assert!(!shortened(&line, 0).starts_with('…'));
+        assert!(!shortened(&line, line.len()).ends_with('…'));
+    }
+
+    #[test]
+    fn components_are_searched_for_typescript_names() {
+        let t = Temp::new();
+        for file in ["a.ts", "b.vue", "c.svelte", "d.py"] {
+            std::fs::write(t.0.join(file), "greet()\n").unwrap();
+        }
+        let files: Vec<String> = leftover_lines(&t.0, Lang::TypeScript, "greet")
+            .into_iter()
+            .map(|(file, _)| file)
+            .collect();
+        assert_eq!(files, ["a.ts", "b.vue", "c.svelte"]);
+    }
+
+    #[test]
+    fn server_root_python_projects_of_their_own() {
+        let t = Temp::new();
+        std::fs::create_dir(t.0.join(".git")).unwrap();
+        let backend = t.0.join("backend");
+        std::fs::create_dir_all(backend.join("src/acme")).unwrap();
+        std::fs::create_dir_all(backend.join("tests")).unwrap();
+        let root = |file: &str| server_root(&backend.join(file), &t.0, Lang::Python);
+        assert_eq!(root("tests/test_core.py"), (t.0.clone(), true));
+        for marker in ["requirements.txt", "setup.py"] {
+            std::fs::write(backend.join(marker), "").unwrap();
+            for file in ["src/acme/core.py", "tests/test_core.py"] {
+                assert_eq!(root(file), (backend.clone(), false));
+            }
+            std::fs::remove_file(backend.join(marker)).unwrap();
+        }
+        std::fs::write(backend.join("requirements.txt"), "").unwrap();
+        std::fs::remove_dir_all(backend.join("src")).unwrap();
+        // An environment of its own.
+        std::fs::create_dir(backend.join(".venv")).unwrap();
+        assert_eq!(root("app.py"), (t.0.clone(), true));
+        std::fs::write(backend.join(".venv/pyvenv.cfg"), "").unwrap();
+        assert_eq!(root("app.py"), (backend.clone(), false));
+        std::fs::write(t.0.join("pyproject.toml"), "").unwrap();
+        assert_eq!(root("app.py"), (t.0.clone(), false));
+    }
+
+    /// Which folder is the root when a project file stands in more than one, or in one that
+    /// may be a tool folder: how the code around it imports it says so.
+    #[test]
+    fn server_root_python_follows_the_imports() {
+        let root = |files: &[(&str, &str)], file: &str| {
+            let t = Temp::new();
+            std::fs::create_dir(t.0.join(".git")).unwrap();
+            for (path, text) in files {
+                std::fs::create_dir_all(t.0.join(path).parent().unwrap()).unwrap();
+                std::fs::write(t.0.join(path), text).unwrap();
+            }
+            let (root, _) = server_root(&t.0.join(file), &t.0, Lang::Python);
+            root.strip_prefix(&t.0)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let inner = [
+            ("requirements.txt", ""),
+            ("lib/pyproject.toml", ""),
+            ("lib/core.py", ""),
+        ];
+        let with = |test: &'static str| {
+            let mut files = inner.to_vec();
+            files.push(("tests/test_core.py", test));
+            root(&files, "lib/core.py")
+        };
+        for test in [
+            "from lib.core import x\n",
+            "import os, lib.core as c\n",
+            "from lib import (  # all\n    other,\n    core,\n)\n",
+            "from lib import \\\n    core\n",
+        ] {
+            assert_eq!(with(test), "", "{test}");
+        }
+        for test in [
+            "from core import x\n",
+            // Not there: an installed package of the same name.
+            "from lib.other import x\n",
+            "import lib\n",
+            "from .lib.core import x\n",
+            "from library.core import x\n",
+            "# from lib.core import x\n",
+        ] {
+            assert_eq!(with(test), "lib", "{test}");
+        }
+        let nested = [
+            ("setup.py", ""),
+            ("lib/setup.py", ""),
+            ("lib/src/core.py", ""),
+            ("tests/test_core.py", "from lib.src.core import x\n"),
+        ];
+        assert_eq!(root(&nested, "lib/src/core.py"), "");
+        // A package named as its folder.
+        let named = [
+            ("lib/setup.py", ""),
+            ("lib/src/lib/core.py", ""),
+            ("lib/tests/test_core.py", "from lib.core import x\n"),
+        ];
+        assert_eq!(root(&named, "lib/src/lib/core.py"), "lib");
+        let tool = [
+            ("tools/audio/requirements.txt", ""),
+            ("tools/audio/src/core.py", ""),
+            ("tests/test_core.py", "from tools.audio.src import core\n"),
+        ];
+        assert_eq!(root(&tool, "tools/audio/src/core.py"), "");
+        assert_eq!(root(&tool[..2], "tools/audio/src/core.py"), "tools/audio");
     }
 
     #[test]
@@ -4461,6 +7490,141 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    /// Two Windows paths as text, in any of the forms Windows writes them: the comparison
+    /// `contains` makes on Windows, which runs here on the text alone.
+    #[test]
+    fn windows_paths_below_a_root_as_text() {
+        assert_eq!(windows_text(r"\\?\UNC\Server\Share\a"), r"\\Server\Share\a");
+        assert_eq!(windows_text(r"\\?\D:\a"), r"D:\a");
+        assert_eq!(windows_text(r"D:/a/"), r"D:\a\");
+        assert_eq!(windows_text(r"\\?\unc\Server\Share\a"), r"\\Server\Share\a");
+        assert_eq!(windows_text(r"D:\a\b"), r"D:\a\b");
+        // Only what is absolute and resolved is compared at all.
+        for path in [
+            "",
+            r"D:",
+            r"D:a",
+            r"a",
+            r"\\server",
+            r"\\.\D:\a",
+            r"D:\a\.\b",
+        ] {
+            assert!(windows_parts(path).is_none(), "{path}");
+        }
+        assert_eq!(windows_parts(r"\\?\UNC\s\sh\A").unwrap(), [r"\\s\sh", "a"]);
+        assert_eq!(windows_parts(r"D:\").unwrap(), ["d:"]);
+        assert_eq!(windows_parts("/p/A").unwrap(), [r"\", "p", "a"]);
+        assert_eq!(windows_parts(r"D:/A/B/").unwrap(), ["d:", "a", "b"]);
+        check_windows_paths(windows_contains);
+    }
+
+    /// The same through `contains` itself, with the paths as `Path`s.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_below_a_root() {
+        check_windows_paths(|root, file| contains(Path::new(root), Path::new(file)));
+    }
+
+    /// `contains` is right on these pairs, whatever it is given them as.
+    fn check_windows_paths(contains: impl Fn(&str, &str) -> bool) {
+        // A drive root in each form, and what lies below it; the root of the file itself.
+        for (root, file) in [
+            (r"\\?\D:\", r"D:\a\b\c.rs"),
+            (r"D:\", r"\\?\D:\a\b\c.rs"),
+            (r"\\?\D:\", r"\\?\D:\"),
+            (r"D:\", r"d:/"),
+            (r"D:\a\", r"\\?\D:\a"),
+            (r"D:\a", r"\\?\D:\a\b\c.rs"),
+            (r"d:\A", r"D:/a/b"),
+            (r"\\?\D:\a\b", r"D:\a\b"),
+            (r"\\?\D:\a\b\", r"d:/a/b/"),
+            // A network share in each form is one component.
+            (r"\\server\share", r"\\?\UNC\server\share\a\b.rs"),
+            (r"\\?\UNC\server\share", r"\\SERVER\share\a"),
+            (r"\\?\UNC\server\share\a", r"\\server\share\a"),
+            (r"\\server\share\", r"\\?\UNC\server\share\a"),
+            // Without a drive, both alike.
+            ("/p", "/p/a/one.rs"),
+            (r"\p\a", "/P/a"),
+        ] {
+            assert!(contains(root, file), "{root} ~ {file}");
+        }
+        // Not below: a name that begins with the root's last component, a file above the
+        // root, another drive, another share, a share that begins like the root's, a
+        // root-relative path and a relative one, a drive without its root, `..` in it.
+        for (root, file) in [
+            (r"D:\a", r"D:\ab"),
+            (r"\\?\D:\a\b", r"D:\a"),
+            (r"D:\a\b", r"D:\a\b\c\..\.."),
+            (r"D:\", r"E:\"),
+            (r"D:\", r"E:\a"),
+            (r"\\?\D:\", r"E:\a"),
+            (r"\\server\share", r"\\server\share2\a"),
+            (r"\\server\share", r"\\server2\share\a"),
+            (r"\\server\share", r"\\other\share\a"),
+            (r"\\server\share", r"\server\share\a"),
+            (r"\\?\UNC\server\share\a", r"\\?\UNC\server\share\b"),
+            (r"D:\", r"\a"),
+            (r"\", r"D:\a"),
+            ("/p/a", "/p/ab"),
+            (r"D:\", r"a\b"),
+            (r"D:\a", r"D:b"),
+            (r"D:", r"D:\a"),
+            (r"D:\a\..\b", r"D:\a\..\b"),
+            (r"", r"D:\a"),
+            (r"\\.\D:\a", r"\\.\D:\a"),
+        ] {
+            assert!(!contains(root, file), "{root} ~ {file}");
+        }
+    }
+
+    /// The same with the paths of this machine: the drive as the top of the file system,
+    /// as `declared` reads below it, and a file of the repository.
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_root_contains_the_project() {
+        let dir = canonical(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(
+            !dir.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            dir.display()
+        );
+        // What `canonicalize` answers, and what `declared` makes of either form: the top of
+        // the file system, as `Path::ancestors` gives it, prefix taken off or kept.
+        let raw = dir.canonicalize().unwrap();
+        assert!(
+            raw.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            raw.display()
+        );
+        for project in [dir.as_path(), raw.as_path()] {
+            let top = project.ancestors().last().unwrap();
+            assert!(contains(top, &dir), "{} ~ {}", top.display(), dir.display());
+            assert!(contains(top, &project.join("src")), "{}", top.display());
+            assert!(!contains(&project.join("src"), &dir), "{}", top.display());
+            let text = project_text(top, &project.join("Cargo.toml")).unwrap();
+            assert!(text.contains("[package]"), "{}", top.display());
+        }
+        let top = canonical(dir.ancestors().last().unwrap()).unwrap();
+        assert!(
+            contains(&top, &dir),
+            "{} ~ {}",
+            top.display(),
+            dir.display()
+        );
+        assert!(contains(&dir, &dir));
+        assert!(!contains(&dir, &top));
+        // What `project_text` reads below the top of the file system, and what it refuses
+        // below a folder of the repository.
+        let file = dir.join("Cargo.toml");
+        let text = project_text(&top, &file).unwrap();
+        assert!(text.contains("[package]"), "{text}");
+        let src = dir.join("src");
+        let why = project_text(&src, &file).unwrap_err();
+        assert!(why.contains("outside the project root"), "{why}");
+        assert!(project_text(&src, &src.join("main.rs")).is_ok());
     }
 
     #[test]

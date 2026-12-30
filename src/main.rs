@@ -1,15 +1,21 @@
 mod agents;
+mod confine;
 mod daemon;
+mod dart;
 mod edit;
 #[allow(dead_code)]
 mod json;
 mod lang;
 mod lsp;
 mod mcp;
+mod php;
 #[allow(dead_code, clippy::items_after_test_module)]
 mod pipe;
 mod python;
+#[allow(dead_code)]
+mod swift;
 mod tools;
+mod xcode;
 
 use std::path::PathBuf;
 

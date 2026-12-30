@@ -21,9 +21,12 @@ jobs:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the compiler; rustup installs it on first use.
       - run: rustup show active-toolchain || rustup toolchain install
+      # For tests/servers.rs. Not in rust-toolchain.toml, which would install it for every contributor.
+      - run: rustup component add rust-analyzer
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --release
+      # The output says which tests were skipped for want of a language server.
+      - run: cargo test --release --no-fail-fast -- --show-output
       - name: No crates
         shell: bash
         run: |

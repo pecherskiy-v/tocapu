@@ -12,10 +12,13 @@ pub enum Lang {
     Cpp,
     Kotlin,
     Swift,
+    Php,
+    Dart,
+    Bash,
 }
 
 impl Lang {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Rust,
         Self::Go,
         Self::TypeScript,
@@ -24,6 +27,9 @@ impl Lang {
         Self::Cpp,
         Self::Kotlin,
         Self::Swift,
+        Self::Php,
+        Self::Dart,
+        Self::Bash,
     ];
     pub fn from_path(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
@@ -35,6 +41,9 @@ impl Lang {
             "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
             "kt" | "kts" => Some(Self::Kotlin),
             "swift" => Some(Self::Swift),
+            "php" => Some(Self::Php),
+            "dart" => Some(Self::Dart),
+            "sh" | "bash" => Some(Self::Bash),
             _ => None,
         }
     }
@@ -52,6 +61,9 @@ impl Lang {
             }
             Self::Kotlin => "kotlin",
             Self::Swift => "swift",
+            Self::Php => "php",
+            Self::Dart => "dart",
+            Self::Bash => "shellscript",
             Self::Vue => "vue",
             Self::TypeScript => match path.extension().and_then(|e| e.to_str()) {
                 Some("vue") => "vue",
@@ -72,6 +84,9 @@ impl Lang {
             Self::Cpp => "cpp",
             Self::Kotlin => "kotlin",
             Self::Swift => "swift",
+            Self::Php => "php",
+            Self::Dart => "dart",
+            Self::Bash => "bash",
         }
     }
     pub fn display(self) -> &'static str {
@@ -84,6 +99,9 @@ impl Lang {
             Self::Cpp => "clangd",
             Self::Kotlin => "kotlin-lsp",
             Self::Swift => "sourcekit-lsp",
+            Self::Php => "intelephense",
+            Self::Dart => "dart language-server",
+            Self::Bash => "bash-language-server",
         }
     }
     pub fn markers(self) -> &'static [&'static str] {
@@ -91,13 +109,10 @@ impl Lang {
             Self::Rust => &["Cargo.toml"],
             Self::Go => &["go.work", "go.mod"],
             Self::TypeScript | Self::Vue => &["tsconfig.json", "jsconfig.json", "package.json"],
-            Self::Python => &[
-                "pyproject.toml",
-                "pyrightconfig.json",
-                "setup.py",
-                "setup.cfg",
-                "requirements.txt",
-            ],
+            // setup.py, setup.cfg and requirements.txt bound a project only when the folder
+            // stands on its own (`python::own_project`): a tool folder inside a repository has
+            // them too and is imported as a package.
+            Self::Python => &["pyproject.toml", "pyrightconfig.json"],
             Self::Cpp => &[
                 "compile_commands.json",
                 "compile_flags.txt",
@@ -114,6 +129,10 @@ impl Lang {
                 "pom.xml",
             ],
             Self::Swift => &["Package.swift"],
+            Self::Php => &["composer.json"],
+            Self::Dart => &["pubspec.yaml"],
+            // Shell scripts carry no project marker: the root is the server root.
+            Self::Bash => &[],
         }
     }
     pub fn limit(self) -> Option<usize> {
@@ -159,6 +178,11 @@ pub struct ServerCommand {
 /// program that lies in a repository must not be started because of its name.
 fn on_path(exe: &str) -> Option<PathBuf> {
     in_dirs(&std::env::var_os("PATH")?, exe).next()
+}
+/// The `shellcheck` of the user's PATH (bash-language-server is given it by its absolute
+/// path: a bare name would be looked up in the project's folder on Windows).
+pub fn shellcheck() -> Option<PathBuf> {
+    on_path(&exe("shellcheck"))
 }
 pub fn python() -> Option<PathBuf> {
     // The order of basedpyright: on Windows `python3` can be a stub that opens the shop.
@@ -218,14 +242,27 @@ pub fn vue_package(home: &Path) -> Option<PathBuf> {
         })
         .filter(|p| p.join("bin/vue-language-server.js").is_file())
 }
+/// The Dart SDK a Flutter install carries: `<flutter>/cache/dart-sdk/bin/dart`.
+fn flutter_dart(flutter: &Path) -> Option<PathBuf> {
+    let dart = flutter
+        .parent()?
+        .join("cache")
+        .join("dart-sdk")
+        .join("bin")
+        .join(exe("dart"));
+    dart.is_file().then_some(dart)
+}
 #[cfg(target_os = "macos")]
-fn xcrun_find(name: &str) -> Option<PathBuf> {
-    let output = Command::new(on_path("xcrun")?)
+pub fn xcrun_find(name: &str) -> Option<PathBuf> {
+    // The shim that finds the toolchain the user selected (`xcode-select`), never an `xcrun`
+    // that `PATH` names in a project; what it prints is a program only as an absolute path
+    // of an existing file.
+    let output = Command::new("/usr/bin/xcrun")
         .args(["--find", name])
         .output()
         .ok()?;
-    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    (output.status.success() && path.is_file()).then_some(path)
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    (output.status.success() && path.is_absolute() && path.is_file()).then_some(path)
 }
 #[cfg(not(target_os = "macos"))]
 fn xcrun_find(_name: &str) -> Option<PathBuf> {
@@ -259,6 +296,12 @@ pub fn locate(
             "sourcekit_lsp",
             "install the Swift toolchain (swift.org/install)",
         ),
+        Lang::Php => ("php_server", "npm install -g intelephense"),
+        Lang::Dart => (
+            "dart_server",
+            "install the Flutter or Dart SDK (dart.dev/get-dart)",
+        ),
+        Lang::Bash => ("bash_server", "npm install -g bash-language-server"),
     };
     let configured = std::fs::read_to_string(home.join("config"))
         .ok()
@@ -340,11 +383,13 @@ pub fn locate(
             let own = use_project.then(|| root.join("node_modules"));
             // `package` can be a link into a store; its neighbours are beside the link or in the store.
             let beside = package.parent().map(Path::to_path_buf);
+            // Joined part by part: the server splits this path at the system's separator only, and one it
+            // cannot read it drops for the project's own copy, which the guard then refuses.
             tsserver = beside
                 .into_iter()
                 .chain([package.join(".."), package.join("node_modules")])
                 .chain(own)
-                .map(|modules| modules.join("typescript/lib/tsserver.js"))
+                .map(|modules| modules.join("typescript").join("lib").join("tsserver.js"))
                 .find(|p| p.is_file());
             if tsserver.is_none() && !use_project {
                 return Err(format!(
@@ -355,6 +400,58 @@ pub fn locate(
             }
             args.push(script.to_string_lossy().into_owned());
             args.push("--stdio".into());
+            on_path(&exe("node")).ok_or_else(missing)?
+        }
+        // Intelephense is an npm package whose server is `node <package>/lib/intelephense.js --stdio`.
+        Lang::Php => {
+            let script = configured
+                .or_else(|| {
+                    global_roots()
+                        .into_iter()
+                        .map(|p| p.join("intelephense"))
+                        .find(|p| p.join("lib/intelephense.js").is_file())
+                })
+                .map(|p| p.join("lib/intelephense.js"))
+                .filter(|p| p.is_file())
+                .ok_or_else(missing)?;
+            args.push(script.to_string_lossy().into_owned());
+            args.push("--stdio".into());
+            on_path(&exe("node")).ok_or_else(missing)?
+        }
+        // `dart language-server --protocol=lsp`; the SDK may be the one behind a `flutter` on PATH.
+        Lang::Dart => {
+            // The server runs the plugins the project's analysis_options.yaml names (dart.rs).
+            if let Some(why) = crate::dart::refusal(root, home) {
+                return Err(why);
+            }
+            args.push("language-server".into());
+            args.push("--protocol=lsp".into());
+            configured
+                .filter(|p| p.is_file())
+                .or_else(|| on_path(&exe("dart")))
+                .or_else(|| {
+                    on_path(if cfg!(windows) {
+                        "flutter.bat"
+                    } else {
+                        "flutter"
+                    })
+                    .and_then(|f| flutter_dart(&f))
+                })
+                .ok_or_else(missing)?
+        }
+        // bash-language-server is an npm package started through node: `<package>/out/cli.js start`.
+        Lang::Bash => {
+            let package = configured
+                .or_else(|| {
+                    global_roots()
+                        .into_iter()
+                        .map(|p| p.join("bash-language-server"))
+                        .find(|p| p.join("out/cli.js").is_file())
+                })
+                .filter(|p| p.join("out/cli.js").is_file())
+                .ok_or_else(missing)?;
+            args.push(package.join("out/cli.js").to_string_lossy().into_owned());
+            args.push("start".into());
             on_path(&exe("node")).ok_or_else(missing)?
         }
         Lang::Rust => {
@@ -427,6 +524,9 @@ pub fn locate(
         Lang::Python if config_flag(home, "python.use_project") != Some(true) => {
             vec![(crate::python::ENV, root.join(".venv").into())]
         }
+        // The server runs no `pub` command for the project (the hooks of a package are code
+        // too); a plain open did not run one in 3.14, measured.
+        Lang::Dart => vec![("DART_SERVER_DISABLE_PUB_COMMAND", "true".into())],
         _ => Vec::new(),
     };
     Ok(ServerCommand {
@@ -650,6 +750,10 @@ mod tests {
             ("kt", Lang::Kotlin, "kotlin"),
             ("kts", Lang::Kotlin, "kotlin"),
             ("swift", Lang::Swift, "swift"),
+            ("php", Lang::Php, "php"),
+            ("dart", Lang::Dart, "dart"),
+            ("sh", Lang::Bash, "shellscript"),
+            ("bash", Lang::Bash, "shellscript"),
         ] {
             let path = PathBuf::from(format!("file.{ext}"));
             assert_eq!(Lang::from_path(&path), Some(lang));
@@ -823,6 +927,58 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn the_projects_dart_plugins_need_the_users_word() {
+        let dir = temp("dart");
+        let config = dir.join("config");
+        std::fs::write(&config, "").unwrap();
+        let call = |root: &Path| locate(Lang::Dart, root, &dir, &dir);
+        // No plugins: the server is looked for as usual (found or not).
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("pubspec.yaml"), "name: plain\n").unwrap();
+        std::fs::write(
+            plain.join("analysis_options.yaml"),
+            "include: package:flutter_lints/flutter.yaml\n",
+        )
+        .unwrap();
+        assert!(
+            !call(&plain)
+                .err()
+                .unwrap_or_default()
+                .contains("dart.use_project_plugins")
+        );
+        std::fs::write(
+            plain.join("analysis_options.yaml"),
+            "plugins:\n  custom_lint:\n    path: ../custom_lint\n",
+        )
+        .unwrap();
+        for extra in ["", "dart.use_project_plugins = false\n"] {
+            std::fs::write(&config, extra).unwrap();
+            let error = call(&plain).err().unwrap();
+            assert!(error.contains("names `plugins` on line 1"), "{error}");
+            assert!(
+                error.contains("`dart.use_project_plugins = true`"),
+                "{error}"
+            );
+            assert!(error.contains(&config.display().to_string()), "{error}");
+        }
+        std::fs::write(&config, "dart.use_project_plugins = true\n").unwrap();
+        let error = call(&plain).err().unwrap_or_default();
+        assert!(!error.contains("dart.use_project_plugins"), "{error}");
+        // A project without plugins gets the server with `pub` off.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        if let Ok(command) = call(&other) {
+            assert!(
+                command
+                    .env
+                    .iter()
+                    .any(|e| e.0 == "DART_SERVER_DISABLE_PUB_COMMAND" && e.1 == "true")
+            );
+        }
+    }
+
+    #[test]
     fn the_projects_typescript_needs_the_users_word() {
         let dir = temp("ts");
         let package = dir.join("global/typescript-language-server");
@@ -865,7 +1021,11 @@ mod tests {
         let lib = dir.join("global/typescript/lib");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("tsserver.js"), "").unwrap();
-        assert!(write("").unwrap().tsserver.is_some());
+        // As text: paths compare equal whatever their separators, but the server splits this one.
+        let found = write("").unwrap().tsserver.unwrap();
+        let tail: PathBuf = ["typescript", "lib", "tsserver.js"].iter().collect();
+        let (found, tail) = (found.to_str().unwrap(), tail.to_str().unwrap());
+        assert!(found.ends_with(tail), "{found}");
         assert!(guarded(""));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -879,6 +1039,21 @@ mod tests {
             node_root(Path::new("/node/node.exe"), true),
             Some(PathBuf::from("/node/node_modules"))
         );
+    }
+    #[test]
+    fn flutter_sdk_dart() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("flutter-{}", std::process::id()));
+        let flutter = base.join("flutter").join("bin").join("flutter");
+        assert_eq!(flutter_dart(&flutter), None);
+        let dart = base
+            .join("flutter/bin/cache/dart-sdk/bin")
+            .join(exe("dart"));
+        std::fs::create_dir_all(dart.parent().unwrap()).unwrap();
+        std::fs::write(&dart, "").unwrap();
+        assert_eq!(flutter_dart(&flutter), Some(dart));
+        std::fs::remove_dir_all(&base).unwrap();
     }
     #[test]
     fn config_and_package_bins() {
